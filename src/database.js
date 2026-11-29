@@ -10,8 +10,12 @@ import {
   ACTIVE_WINDOW_MS,
   DEFAULT_ADMIN_PERMISSIONS,
   DEFAULT_SETTINGS,
+  FIRST_WITHDRAWAL_MIN_VERIFIED_REFERRALS,
+  GOOGLE_PLAY_FIXED_VALUE_PAISE,
   MAX_MANUAL_BALANCE_ADJUSTMENT_PAISE,
   OWNER_PERMISSIONS,
+  PROMO_GIFT_CODES,
+  SECOND_WITHDRAWAL_MIN_VERIFIED_REFERRALS,
   VOUCHER_CATEGORY_LIST,
   generateId,
   getConfiguredLogChannelId,
@@ -1406,6 +1410,7 @@ export async function executeCreateWithdrawalTransaction(env, withdrawal) {
   const db = assertDB(env);
   const safeAmount = toNonNegInt(withdrawal.amountPaise);
   const uid = String(withdrawal.userId);
+  const category = String(withdrawal.category);
   const ledgerId = generateId('LDG');
   const cooldownMs = Math.max(0, toInt(withdrawal.cooldownMs, 0));
   const now = toInt(withdrawal.createdAt, Date.now());
@@ -1439,16 +1444,30 @@ export async function executeCreateWithdrawalTransaction(env, withdrawal) {
              active_pending_withdrawal_id = ?
          WHERE telegram_id = ?
            AND balance_paise >= ?
-           AND (? = 0 OR last_approved_withdrawal_at IS NULL OR last_approved_withdrawal_at <= ?)`
+           AND (? = 0 OR last_approved_withdrawal_at IS NULL OR last_approved_withdrawal_at <= ?)
+           AND EXISTS (
+             SELECT 1 FROM vouchers WHERE category = ? AND status = 'available'
+           )`
       )
-      .bind(safeAmount, safeAmount, withdrawal.id, uid, safeAmount, cooldownMs, minAllowedApprovedAt),
+      .bind(
+        safeAmount,
+        safeAmount,
+        withdrawal.id,
+        uid,
+        safeAmount,
+        cooldownMs,
+        minAllowedApprovedAt,
+        category
+      ),
 
     db
       .prepare(
         `INSERT INTO withdrawals (
           id, user_id, username, user_name, amount_paise, category, status,
           created_at, user_balance_snapshot_paise
-        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+        )
+        SELECT ?, ?, ?, ?, ?, ?, 'pending', ?, ?
+        WHERE (SELECT changes()) = 1`
       )
       .bind(
         withdrawal.id,
@@ -1456,7 +1475,7 @@ export async function executeCreateWithdrawalTransaction(env, withdrawal) {
         String(withdrawal.username || ''),
         String(withdrawal.userName || ''),
         safeAmount,
-        String(withdrawal.category),
+        category,
         now,
         toNonNegInt(withdrawal.userBalanceSnapshotPaise)
       ),
@@ -1472,22 +1491,35 @@ export async function executeCreateWithdrawalTransaction(env, withdrawal) {
                balance_paise + ?, balance_paise,
                'withdrawal', ?, ?, ?
         FROM users
-        WHERE telegram_id = ?`
+        WHERE telegram_id = ?
+          AND EXISTS (SELECT 1 FROM withdrawals WHERE id = ?)`
       )
       .bind(
         ledgerId,
         safeAmount,
         safeAmount,
         withdrawal.id,
-        `Reserved balance for withdrawal ${withdrawal.id} (${withdrawal.category})`,
+        `Reserved balance for withdrawal ${withdrawal.id} (${category})`,
         now,
-        uid
+        uid,
+        withdrawal.id
       ),
   ];
 
   try {
     const results = await db.batch(statements);
-    if (Number(results?.[0]?.meta?.changes ?? 0) === 0) {
+    if (
+      Number(results?.[0]?.meta?.changes ?? 0) === 0 ||
+      Number(results?.[1]?.meta?.changes ?? 0) === 0
+    ) {
+      const stockLeft = await countAvailableVouchersByCategory(env, category);
+      if (stockLeft <= 0) {
+        return {
+          ok: false,
+          outOfStock: true,
+          error: '🔴 Selected reward is currently OUT OF STOCK. Your balance was not deducted.',
+        };
+      }
       return {
         ok: false,
         error: '⏳ Withdrawal Cooldown or insufficient balance prevented this request.',
@@ -3821,5 +3853,656 @@ export async function getSuspiciousDeviceClustersPage(env, page = 1, pageSize = 
     };
   }
 }
+
+// ============================================================================
+// PROMO GIFT CLAIMS (PNAFIRST20 — First 20 Unique Users, ₹3 = 300 Paise)
+// ============================================================================
+
+export async function ensurePromoGiftTables(db) {
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS promo_gift_campaigns (
+        code TEXT PRIMARY KEY,
+        reward_paise INTEGER NOT NULL CHECK (reward_paise > 0),
+        max_claims INTEGER NOT NULL CHECK (max_claims > 0),
+        claimed_count INTEGER NOT NULL DEFAULT 0 CHECK (claimed_count >= 0 AND claimed_count <= max_claims),
+        active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`
+    )
+    .run();
+
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS promo_gift_claims (
+        id TEXT PRIMARY KEY,
+        code TEXT NOT NULL REFERENCES promo_gift_campaigns(code) ON DELETE RESTRICT,
+        user_id TEXT NOT NULL REFERENCES users(telegram_id) ON DELETE RESTRICT,
+        amount_paise INTEGER NOT NULL CHECK (amount_paise > 0),
+        claimed_at INTEGER NOT NULL,
+        UNIQUE(code, user_id)
+      )`
+    )
+    .run();
+
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_promo_gift_claims_code_time ON promo_gift_claims(code, claimed_at ASC)`
+    )
+    .run();
+
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_promo_gift_claims_user ON promo_gift_claims(user_id, claimed_at DESC)`
+    )
+    .run();
+
+  await db
+    .prepare(
+      `CREATE TRIGGER IF NOT EXISTS trg_promo_gift_claims_guard
+       BEFORE INSERT ON promo_gift_claims
+       BEGIN
+         SELECT CASE
+           WHEN EXISTS (
+             SELECT 1 FROM promo_gift_claims
+             WHERE code = NEW.code AND user_id = NEW.user_id
+           )
+           THEN RAISE(ABORT, 'GIFT_ALREADY_CLAIMED')
+           WHEN (
+             SELECT COUNT(*) FROM promo_gift_claims WHERE code = NEW.code
+           ) >= COALESCE(
+             (SELECT max_claims FROM promo_gift_campaigns WHERE code = NEW.code AND active = 1),
+             0
+           )
+           THEN RAISE(ABORT, 'GIFT_LIMIT_REACHED')
+         END;
+       END`
+    )
+    .run();
+
+  const now = Date.now();
+  const def = PROMO_GIFT_CODES.PNAFIRST20;
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO promo_gift_campaigns (
+        code, reward_paise, max_claims, claimed_count, active, created_at, updated_at
+      ) VALUES (?, ?, ?, 0, 1, ?, ?)`
+    )
+    .bind(def.code, def.rewardPaise, def.maxClaims, now, now)
+    .run();
+}
+
+export async function getPromoGiftCampaignStatus(env, rawCode = 'PNAFIRST20', userId = null) {
+  const db = assertDB(env);
+  await ensurePromoGiftTables(db);
+  const cleanCode = String(rawCode || '')
+    .trim()
+    .toUpperCase();
+
+  const [campaignRow, countRow, userClaimRow] = await Promise.all([
+    db
+      .prepare('SELECT * FROM promo_gift_campaigns WHERE code = ? AND active = 1')
+      .bind(cleanCode)
+      .first(),
+    db
+      .prepare('SELECT COUNT(*) AS cnt FROM promo_gift_claims WHERE code = ?')
+      .bind(cleanCode)
+      .first(),
+    userId
+      ? db
+          .prepare('SELECT * FROM promo_gift_claims WHERE code = ? AND user_id = ?')
+          .bind(cleanCode, String(userId))
+          .first()
+      : Promise.resolve(null),
+  ]);
+
+  if (!campaignRow) {
+    return {
+      exists: false,
+      code: cleanCode,
+      rewardPaise: 0,
+      maxClaims: 0,
+      claimedCount: 0,
+      remainingClaims: 0,
+      limitReached: false,
+      userClaimed: false,
+      userClaim: null,
+    };
+  }
+
+  const maxClaims = toNonNegInt(campaignRow.max_claims);
+  const claimedCount = Math.min(maxClaims, toNonNegInt(countRow?.cnt));
+  const remainingClaims = Math.max(0, maxClaims - claimedCount);
+
+  return {
+    exists: true,
+    code: String(campaignRow.code),
+    rewardPaise: toNonNegInt(campaignRow.reward_paise),
+    maxClaims,
+    claimedCount,
+    remainingClaims,
+    limitReached: remainingClaims <= 0,
+    userClaimed: Boolean(userClaimRow),
+    userClaim: userClaimRow
+      ? {
+          id: String(userClaimRow.id),
+          code: String(userClaimRow.code),
+          userId: String(userClaimRow.user_id),
+          amountPaise: toNonNegInt(userClaimRow.amount_paise),
+          claimedAt: toInt(userClaimRow.claimed_at),
+        }
+      : null,
+  };
+}
+
+/**
+ * Atomically claim a promo gift code (e.g. "PNAFIRST20") for a user.
+ * Guarantees:
+ *   - First 20 unique users only (enforced by SQLite BEFORE INSERT trigger + CHECK constraint).
+ *   - 1 claim per user (`UNIQUE(code, user_id)` + ledger `UNIQUE(entry_type, reference_type, reference_id)`).
+ *   - Failed or invalid attempts never increment `claimed_count`.
+ *   - Credits ₹3 (300 paise) atomically to `users.balance_paise` and `users.total_earned_paise`.
+ */
+export async function executeClaimPromoGiftTransaction(env, { userId, code, rawCode }) {
+  const db = assertDB(env);
+  await ensurePromoGiftTables(db);
+
+  const uid = String(typeof userId === 'object' && userId !== null ? userId.id || userId.userId : userId || '').trim();
+  const cleanCode = String(code ?? rawCode ?? '')
+    .trim()
+    .toUpperCase();
+
+  if (!uid) {
+    return { ok: false, error: 'User ID is required.' };
+  }
+  if (!cleanCode) {
+    return { ok: false, invalidCode: true, error: 'Please enter a gift code.' };
+  }
+
+  const user = await getUser(env, uid);
+  if (!user) {
+    return { ok: false, error: 'User profile not found. Please send /start first.' };
+  }
+  if (user.status === 'banned') {
+    return { ok: false, error: '🚫 Your account has been restricted.' };
+  }
+  if (user.deviceVerificationStatus === 'rejected') {
+    return {
+      ok: false,
+      error: '🚨 Device security conflict detected on account. Protected actions are blocked.',
+    };
+  }
+
+  const statusBefore = await getPromoGiftCampaignStatus(env, cleanCode, uid);
+  if (!statusBefore.exists) {
+    return {
+      ok: false,
+      invalidCode: true,
+      error: '❌ Invalid gift code. Please check the code and try again.',
+    };
+  }
+
+  if (statusBefore.userClaimed) {
+    return {
+      ok: false,
+      alreadyClaimed: true,
+      code: cleanCode,
+      claimedCount: statusBefore.claimedCount,
+      maxClaims: statusBefore.maxClaims,
+      remainingClaims: statusBefore.remainingClaims,
+      error: `⚠️ You have already claimed ${cleanCode}. Each user can claim this gift code only once.`,
+    };
+  }
+
+  if (statusBefore.limitReached) {
+    return {
+      ok: false,
+      limitReached: true,
+      code: cleanCode,
+      claimedCount: statusBefore.claimedCount,
+      maxClaims: statusBefore.maxClaims,
+      remainingClaims: 0,
+      error: 'Gift limit reached.',
+    };
+  }
+
+  const rewardPaise = statusBefore.rewardPaise;
+  const now = Date.now();
+  const claimId = generateId('GFT');
+  const ledgerId = generateId('LDG');
+
+  const statements = [
+    db
+      .prepare(
+        `INSERT INTO promo_gift_claims (id, code, user_id, amount_paise, claimed_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .bind(claimId, cleanCode, uid, rewardPaise, now),
+
+    db
+      .prepare(
+        `UPDATE promo_gift_campaigns
+         SET claimed_count = (SELECT COUNT(*) FROM promo_gift_claims WHERE code = ?),
+             updated_at = ?
+         WHERE code = ? AND active = 1`
+      )
+      .bind(cleanCode, now, cleanCode),
+
+    db
+      .prepare(
+        `UPDATE users
+         SET balance_paise = balance_paise + ?,
+             total_earned_paise = total_earned_paise + ?
+         WHERE telegram_id = ?`
+      )
+      .bind(rewardPaise, rewardPaise, uid),
+
+    db
+      .prepare(
+        `INSERT INTO ledger (
+          id, user_id, entry_type, direction, amount_paise,
+          balance_before_paise, balance_after_paise,
+          reference_type, reference_id, description, created_at
+        )
+        SELECT ?, telegram_id, 'task_credit', 'credit', ?,
+               balance_paise - ?, balance_paise,
+               'promo_gift', ?, ?, ?
+        FROM users
+        WHERE telegram_id = ?`
+      )
+      .bind(
+        ledgerId,
+        rewardPaise,
+        rewardPaise,
+        `${cleanCode}:${uid}`,
+        `Claimed promo gift code ${cleanCode}`,
+        now,
+        uid
+      ),
+  ];
+
+  try {
+    await db.batch(statements);
+    const [updatedUser, statusAfter] = await Promise.all([
+      getUser(env, uid),
+      getPromoGiftCampaignStatus(env, cleanCode, uid),
+    ]);
+
+    return {
+      ok: true,
+      claimId,
+      code: cleanCode,
+      rewardPaise,
+      claimedCount: statusAfter.claimedCount,
+      maxClaims: statusAfter.maxClaims,
+      remainingClaims: statusAfter.remainingClaims,
+      user: updatedUser,
+    };
+  } catch (err) {
+    const msg = String(err?.message || '');
+    const latestStatus = await getPromoGiftCampaignStatus(env, cleanCode, uid);
+
+    if (
+      msg.includes('GIFT_ALREADY_CLAIMED') ||
+      msg.includes('promo_gift_claims.code, promo_gift_claims.user_id') ||
+      msg.includes('ledger.entry_type, ledger.reference_type, ledger.reference_id') ||
+      latestStatus.userClaimed
+    ) {
+      return {
+        ok: false,
+        alreadyClaimed: true,
+        code: cleanCode,
+        claimedCount: latestStatus.claimedCount,
+        maxClaims: latestStatus.maxClaims,
+        remainingClaims: latestStatus.remainingClaims,
+        error: `⚠️ You have already claimed ${cleanCode}. Each user can claim this gift code only once.`,
+      };
+    }
+
+    if (
+      msg.includes('GIFT_LIMIT_REACHED') ||
+      msg.includes('CHECK') ||
+      latestStatus.limitReached
+    ) {
+      return {
+        ok: false,
+        limitReached: true,
+        code: cleanCode,
+        claimedCount: latestStatus.claimedCount,
+        maxClaims: latestStatus.maxClaims,
+        remainingClaims: 0,
+        error: 'Gift limit reached.',
+      };
+    }
+
+    throw err;
+  }
+}
+
+// ============================================================================
+// VERIFIED REFERRAL & SUCCESSFUL WITHDRAWAL COUNTERS
+// ============================================================================
+
+/**
+ * Count ONLY genuinely verified referrals for a referrer:
+ *   - Must exist in referral_claims or referrals (referred_user_id <> referrer_id)
+ *   - Referred user must exist in users with referred_by = referrerId and referral_credited = 1
+ *   - Referred user must not be banned
+ *   - Referred user's device_verification_status must be 'verified' or 'grandfathered'
+ *   - Referred user must not have a 'pending' or 'rejected' row in referral_reviews
+ */
+export async function countUserVerifiedReferrals(env, userId) {
+  const db = assertDB(env);
+  const uid = String(userId);
+  try {
+    const row = await db
+      .prepare(
+        `SELECT COUNT(DISTINCT rc.referred_user_id) AS verified_count
+         FROM (
+           SELECT referred_user_id, referrer_id FROM referral_claims WHERE referrer_id = ?
+           UNION
+           SELECT referred_user_id, referrer_id FROM referrals WHERE referrer_id = ?
+         ) rc
+         INNER JOIN users u ON u.telegram_id = rc.referred_user_id
+         LEFT JOIN referral_reviews rr ON rr.referred_user_id = rc.referred_user_id
+         WHERE rc.referrer_id = ?
+           AND rc.referred_user_id <> rc.referrer_id
+           AND u.referred_by = ?
+           AND u.referral_credited = 1
+           AND u.status <> 'banned'
+           AND COALESCE(u.device_verification_status, 'unverified') IN ('verified', 'grandfathered')
+           AND (rr.status IS NULL OR rr.status = 'approved')`
+      )
+      .bind(uid, uid, uid, uid)
+      .first();
+    return toNonNegInt(row?.verified_count);
+  } catch {
+    const row = await db
+      .prepare(
+        `SELECT COUNT(DISTINCT rc.referred_user_id) AS verified_count
+         FROM referral_claims rc
+         INNER JOIN users u ON u.telegram_id = rc.referred_user_id
+         WHERE rc.referrer_id = ?
+           AND rc.referred_user_id <> rc.referrer_id
+           AND u.referred_by = ?
+           AND u.referral_credited = 1
+           AND u.status <> 'banned'`
+      )
+      .bind(uid, uid)
+      .first();
+    return toNonNegInt(row?.verified_count);
+  }
+}
+
+/**
+ * Count ONLY genuinely approved/completed withdrawals from the `withdrawals` table.
+ * Pending, rejected, or cancelled withdrawal requests NEVER count as a successful withdrawal.
+ */
+export async function countUserSuccessfulWithdrawals(env, userId) {
+  const db = assertDB(env);
+  const uid = String(userId);
+  const row = await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM withdrawals
+       WHERE user_id = ?
+         AND status = 'approved'`
+    )
+    .bind(uid)
+    .first();
+  return toNonNegInt(row?.cnt);
+}
+
+/**
+ * Determine verified referral requirement for a user's next withdrawal:
+ *   - 1st withdrawal (0 previous approved withdrawals): requires >= 5 verified referrals
+ *   - 2nd withdrawal (1 previous approved withdrawal): requires >= 6 total verified referrals (5 + 1 additional, NOT 11)
+ *   - 3rd+ withdrawal (>= 2 previous approved withdrawals): preserve existing configured rules without inventing new thresholds
+ */
+export async function getUserWithdrawalReferralEligibility(env, userId, settings = null) {
+  const uid = String(userId);
+  const [successfulWithdrawals, verifiedReferrals] = await Promise.all([
+    countUserSuccessfulWithdrawals(env, uid),
+    countUserVerifiedReferrals(env, uid),
+  ]);
+
+  const nextWithdrawalNumber = successfulWithdrawals + 1;
+  let requiredVerifiedReferrals = 0;
+
+  if (nextWithdrawalNumber === 1) {
+    requiredVerifiedReferrals = FIRST_WITHDRAWAL_MIN_VERIFIED_REFERRALS; // 5
+  } else if (nextWithdrawalNumber === 2) {
+    requiredVerifiedReferrals = SECOND_WITHDRAWAL_MIN_VERIFIED_REFERRALS; // 6
+  } else {
+    const configured = Number(settings?.minReferralsAfterSecondWithdrawal ?? 0);
+    requiredVerifiedReferrals =
+      Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : 0;
+  }
+
+  const additionalReferralsRequired = Math.max(0, requiredVerifiedReferrals - verifiedReferrals);
+  const eligible = verifiedReferrals >= requiredVerifiedReferrals;
+
+  return {
+    eligible,
+    successfulWithdrawals,
+    nextWithdrawalNumber,
+    verifiedReferrals,
+    requiredVerifiedReferrals,
+    additionalReferralsRequired,
+  };
+}
+
+// ============================================================================
+// ATOMIC GOOGLE PLAY ₹10 REDEEM CODE ASSIGNMENT TRANSACTION
+// ============================================================================
+
+/**
+ * Atomically assign ONE available ₹10 (1000 paise) Google Play redeem code to a user
+ * and deduct ₹10 (1000 paise) in a single atomic D1 workflow.
+ * Guarantees:
+ *   - If stock is empty, zero balance is deducted.
+ *   - If balance < ₹10 (1000 paise), code is released and zero balance is deducted.
+ *   - Each code is assigned to only one user (UNIQUE voucher_id in voucher_history).
+ *   - Never exposes unclaimed codes.
+ */
+export async function executeClaimGooglePlayCodeTransaction(
+  env,
+  { user, cooldownMs = 0, now = Date.now() }
+) {
+  const db = assertDB(env);
+  const uid = String(user.id);
+  const amountPaise = GOOGLE_PLAY_FIXED_VALUE_PAISE; // Strictly 1000 paise (₹10)
+  const withdrawalId = generateId('WD');
+  const historyId = generateId('VH');
+  const ledgerId = generateId('LDG');
+  const safeCooldownMs = Math.max(0, toInt(cooldownMs, 0));
+  const minAllowedApprovedAt = safeCooldownMs > 0 ? now - safeCooldownMs : 0;
+
+  // Step 1: Atomically reserve 1 available ₹10 Google Play voucher
+  const [reservedRow, metaMap] = await Promise.all([
+    db
+      .prepare(
+        `UPDATE vouchers
+         SET status = 'reserved',
+             assigned_user_id = ?,
+             withdrawal_request_id = ?
+         WHERE id = (
+           SELECT id FROM vouchers
+           WHERE category = 'google_play'
+             AND status = 'available'
+             AND value_paise = 1000
+           ORDER BY added_at ASC, id ASC
+           LIMIT 1
+         )
+         AND status = 'available'
+         RETURNING *`
+      )
+      .bind(uid, withdrawalId)
+      .first(),
+    getVoucherMetadataMap(env),
+  ]);
+
+  if (!reservedRow) {
+    return {
+      ok: false,
+      outOfStock: true,
+      error:
+        '🔴 <b>Google Play Redeem Codes</b> is currently <b>OUT OF STOCK</b>.\n\nYour balance was not deducted.',
+    };
+  }
+
+  const reservedVoucher = mapVoucherRow(reservedRow, metaMap);
+  const userName = [user.firstName || '', user.lastName || ''].join(' ').trim() || 'Telegram User';
+  const username = String(user.username || '');
+  const balanceSnapshotPaise = toNonNegInt(user.balancePaise);
+
+  const statements = [
+    // 1. Atomically deduct ₹10 (1000 paise) from user balance
+    db
+      .prepare(
+        `UPDATE users
+         SET balance_paise = balance_paise - 1000,
+             total_withdrawn_paise = total_withdrawn_paise + 1000,
+             withdrawal_count = withdrawal_count + 1,
+             last_approved_withdrawal_at = ?
+         WHERE telegram_id = ?
+           AND status <> 'banned'
+           AND balance_paise >= 1000
+           AND NOT EXISTS (
+             SELECT 1 FROM withdrawals WHERE user_id = ? AND status = 'pending'
+           )
+           AND (? = 0 OR last_approved_withdrawal_at IS NULL OR last_approved_withdrawal_at <= ?)`
+      )
+      .bind(now, uid, uid, safeCooldownMs, minAllowedApprovedAt),
+
+    // 2. Finalize voucher delivery ONLY if user debit succeeded
+    db
+      .prepare(
+        `UPDATE vouchers
+         SET status = 'delivered',
+             approved_by = 'SYSTEM_INSTANT',
+             delivered_at = ?,
+             assigned_user_id = ?,
+             withdrawal_request_id = ?
+         WHERE id = ?
+           AND status = 'reserved'
+           AND (SELECT changes()) = 1`
+      )
+      .bind(now, uid, withdrawalId, reservedVoucher.id),
+
+    // 3. Insert approved withdrawal record
+    db
+      .prepare(
+        `INSERT INTO withdrawals (
+          id, user_id, username, user_name, amount_paise, category, status,
+          created_at, processed_at, processed_by, voucher_id, voucher_code, user_balance_snapshot_paise
+        )
+        SELECT ?, ?, ?, ?, 1000, 'google_play', 'approved', ?, ?, 'SYSTEM_INSTANT', ?, ?, ?
+        WHERE EXISTS (
+          SELECT 1 FROM vouchers WHERE id = ? AND status = 'delivered' AND withdrawal_request_id = ?
+        )`
+      )
+      .bind(
+        withdrawalId,
+        uid,
+        username,
+        userName,
+        now,
+        now,
+        reservedVoucher.id,
+        reservedVoucher.code,
+        balanceSnapshotPaise,
+        reservedVoucher.id,
+        withdrawalId
+      ),
+
+    // 4. Insert permanent voucher claim history
+    db
+      .prepare(
+        `INSERT INTO voucher_history (
+          id, voucher_id, code, category, value_paise, user_id,
+          username, user_name, withdrawal_request_id, approved_by, delivered_at
+        )
+        SELECT ?, ?, ?, 'google_play', 1000, ?, ?, ?, ?, 'SYSTEM_INSTANT', ?
+        WHERE EXISTS (
+          SELECT 1 FROM withdrawals WHERE id = ? AND status = 'approved'
+        )`
+      )
+      .bind(
+        historyId,
+        reservedVoucher.id,
+        reservedVoucher.code,
+        uid,
+        username,
+        userName,
+        withdrawalId,
+        now,
+        withdrawalId
+      ),
+
+    // 5. Insert immutable ledger debit entry
+    db
+      .prepare(
+        `INSERT INTO ledger (
+          id, user_id, entry_type, direction, amount_paise,
+          balance_before_paise, balance_after_paise,
+          reference_type, reference_id, description, created_at
+        )
+        SELECT ?, telegram_id, 'withdrawal_finalize', 'debit', 1000,
+               balance_paise + 1000, balance_paise,
+               'withdrawal', ?, ?, ?
+        FROM users
+        WHERE telegram_id = ?
+          AND EXISTS (SELECT 1 FROM withdrawals WHERE id = ? AND status = 'approved')`
+      )
+      .bind(
+        ledgerId,
+        withdrawalId,
+        `Claimed ₹10 Google Play Redeem Code (${reservedVoucher.id})`,
+        now,
+        uid,
+        withdrawalId
+      ),
+  ];
+
+  try {
+    const results = await db.batch(statements);
+    const userDebited = Number(results?.[0]?.meta?.changes ?? 0) === 1;
+    const voucherDelivered = Number(results?.[1]?.meta?.changes ?? 0) === 1;
+
+    if (!userDebited || !voucherDelivered) {
+      await releaseReservedVoucherRow(env, reservedVoucher.id);
+      return {
+        ok: false,
+        error: 'Could not complete Google Play code claim due to insufficient balance or cooldown.',
+      };
+    }
+
+    const [updatedWithdrawal, updatedVoucher, updatedUser, remainingStock] = await Promise.all([
+      getWithdrawal(env, withdrawalId),
+      getVoucher(env, reservedVoucher.id),
+      getUser(env, uid),
+      countAvailableVouchersByCategory(env, 'google_play'),
+    ]);
+
+    return {
+      ok: true,
+      withdrawal: updatedWithdrawal,
+      voucher: updatedVoucher,
+      user: updatedUser,
+      remainingStock,
+      amountPaise,
+    };
+  } catch (err) {
+    await releaseReservedVoucherRow(env, reservedVoucher.id);
+    const msg = String(err?.message || '');
+    if (msg.includes('balance_paise') || msg.includes('CHECK')) {
+      return { ok: false, error: 'Insufficient available balance.' };
+    }
+    throw err;
+  }
+}
+
 
 

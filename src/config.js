@@ -125,6 +125,19 @@ export function formatWithdrawalCooldownLabel(minutes) {
   return `${m} Minute${m === 1 ? '' : 's'}`;
 }
 
+export const GOOGLE_PLAY_FIXED_VALUE_PAISE = 1000; // ₹10.00 only
+export const FIRST_WITHDRAWAL_MIN_VERIFIED_REFERRALS = 5;
+export const SECOND_WITHDRAWAL_MIN_VERIFIED_REFERRALS = 6; // 5 existing + 1 additional (NOT 11)
+
+export const PROMO_GIFT_CODES = {
+  PNAFIRST20: {
+    code: 'PNAFIRST20',
+    rewardPaise: 300, // ₹3.00
+    maxClaims: 20, // First 20 unique users only
+    title: 'First 20 Users Gift (₹3)',
+  },
+};
+
 export const BUTTON_STYLES = {
   SUCCESS: 'success', // GREEN
   PRIMARY: 'primary', // BLUE
@@ -136,6 +149,7 @@ export const MENU_BUTTONS = {
   REFER: '👥 Refer & Earn',
   WITHDRAW: '💸 Withdraw',
   DAILY_BONUS: '🎁 Daily Bonus',
+  CLAIM_GIFT: '🎁 Claim Gift',
   TRANSFER: '🔁 Transfer Balance',
   PROFILE: '👤 My Profile',
   UPDATE_CHANNEL: '📢 Update Channel',
@@ -173,6 +187,7 @@ export const ACTIVITY_ACTIONS = {
   BALANCE_ADDED: 'BALANCE_ADDED',
   BALANCE_DEDUCTED: 'BALANCE_DEDUCTED',
   BALANCE_TRANSFERRED: 'BALANCE_TRANSFERRED',
+  PROMO_GIFT_CLAIMED: 'PROMO_GIFT_CLAIMED',
   SECRETARY_CONFIG_CHANGED: 'SECRETARY_CONFIG_CHANGED',
   FORCE_CHANNEL_ADDED: 'FORCE_CHANNEL_ADDED',
   FORCE_CHANNEL_REMOVED: 'FORCE_CHANNEL_REMOVED',

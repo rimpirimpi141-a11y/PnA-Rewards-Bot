@@ -48,6 +48,8 @@ import {
 import { handleAdminStatistics } from './handlers/statistics.js';
 import {
   handleBalanceView,
+  handleClaimGiftCodeInput,
+  handleClaimGiftStart,
   handleProfileView,
   handleSupportView,
   handleTransferAmountInput,
@@ -67,6 +69,7 @@ import {
   handleAdminVoucherStock,
 } from './handlers/voucher.js';
 import {
+  handleGooglePlayInstantClaim,
   handleWithdrawCategorySelect,
   handleWithdrawConfirm,
   handleWithdrawMenu,
@@ -215,6 +218,12 @@ async function handleCallbackQuery(env, callbackQuery, ctx) {
     return;
   }
 
+  if (data === 'usr:claim_gift') {
+    await answerCallbackQuery(env, callbackQuery.id);
+    await handleClaimGiftStart(env, tgUser, chatId);
+    return;
+  }
+
   if (data === 'usr:refer') {
     await answerCallbackQuery(env, callbackQuery.id);
     await handleReferralView(env, tgUser, chatId, msgId);
@@ -295,6 +304,11 @@ async function handleCallbackQuery(env, callbackQuery, ctx) {
   // Withdrawal callbacks
   if (data.startsWith('wd:cat:')) {
     await handleWithdrawCategorySelect(env, callbackQuery, data.slice('wd:cat:'.length));
+    return;
+  }
+
+  if (data === 'wd:gplay_claim') {
+    await handleGooglePlayInstantClaim(env, callbackQuery);
     return;
   }
 
@@ -440,12 +454,16 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // Check active multi-step conversation state (e.g., bulk vouchers, broadcast, user transfers)
+  // Check active multi-step conversation state (e.g., bulk vouchers, broadcast, user transfers, gift claim)
   const state = await getUserState(env, userId);
   if (state) {
     if (state.type?.startsWith('admin_')) {
       const handled = await handleAdminStateInput(env, message, state);
       if (handled) return;
+    }
+    if (state.type === 'user_claim_gift_code') {
+      await handleClaimGiftCodeInput(env, message);
+      return;
     }
     if (state.type === 'user_transfer_recipient') {
       await handleTransferRecipientInput(env, message);
@@ -463,6 +481,12 @@ async function handleMessage(env, message) {
     case MENU_BUTTONS.BALANCE:
     case '/balance':
       await handleBalanceView(env, tgUser, chatId);
+      return;
+
+    case MENU_BUTTONS.CLAIM_GIFT:
+    case '/claimgift':
+    case '/gift':
+      await handleClaimGiftStart(env, tgUser, chatId);
       return;
 
     case MENU_BUTTONS.TRANSFER:

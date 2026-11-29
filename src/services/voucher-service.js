@@ -4,6 +4,7 @@
 
 import {
   ACTIVITY_ACTIONS,
+  GOOGLE_PLAY_FIXED_VALUE_PAISE,
   generateId,
   getCategoryMeta,
   normalizeVoucherCode,
@@ -28,6 +29,7 @@ import { logVoucherBatchAddedEvent, logVoucherDisabledEvent } from './secretary.
  * Bulk-upload multiline voucher codes into a category in one D1 batch workflow.
  * - Trims whitespace & ignores empty lines
  * - Prevents duplicates globally across all categories (UNIQUE normalized_code & code_hash)
+ * - Enforces ₹10 (1000 paise) strictly for Google Play redeem codes
  * - Resets low-stock alert flag automatically if stock rises above threshold
  */
 export async function bulkAddVouchers(
@@ -39,9 +41,24 @@ export async function bulkAddVouchers(
     return { ok: false, error: 'Invalid voucher category selected.' };
   }
 
+  if (category === 'google_play') {
+    if (
+      valuePaise !== undefined &&
+      valuePaise !== null &&
+      Math.round(Number(valuePaise)) !== GOOGLE_PLAY_FIXED_VALUE_PAISE
+    ) {
+      return {
+        ok: false,
+        error: 'Only ₹10 (1000 paise) Google Play redeem codes are supported.',
+      };
+    }
+  }
+
   const settings = await getSettings(env);
   const effectiveValuePaise =
-    Number.isFinite(Number(valuePaise)) && Number(valuePaise) > 0
+    category === 'google_play'
+      ? GOOGLE_PLAY_FIXED_VALUE_PAISE
+      : Number.isFinite(Number(valuePaise)) && Number(valuePaise) > 0
       ? Math.round(Number(valuePaise))
       : settings.defaultVoucherValuePaise;
 

@@ -245,6 +245,34 @@ async function runAllUpgradesTests() {
     )
     .run();
 
+  // Seed 6 verified referrals each for Alice (100001) and Bob (100002) to satisfy 1st (5) and 2nd (6) withdrawal referral rules
+  const nowSeed = Date.now();
+  for (const [referrerId, baseRefId] of [['100001', 910000], ['100002', 920000]]) {
+    for (let i = 1; i <= 6; i++) {
+      const refUid = String(baseRefId + i);
+      sqlite
+        .prepare(
+          `INSERT INTO users (
+            telegram_id, first_name, username, joined_at, last_active_at, status,
+            referred_by, referral_credited, force_join_verified, device_verification_status
+          ) VALUES (?, ?, ?, ?, ?, 'active', ?, 1, 1, 'verified')`
+        )
+        .run(refUid, `RefUser${i}`, `ref_${refUid}`, nowSeed, nowSeed, referrerId);
+      sqlite
+        .prepare(
+          `INSERT INTO referral_claims (referred_user_id, referrer_id, amount_paise, credited_at)
+           VALUES (?, ?, 300, ?)`
+        )
+        .run(refUid, referrerId, nowSeed);
+      sqlite
+        .prepare(
+          `INSERT INTO referrals (id, referrer_id, referred_user_id, referred_name, referred_username, amount_paise, credited_at)
+           VALUES (?, ?, ?, ?, ?, 300, ?)`
+        )
+        .run(`REF-SEED-${refUid}`, referrerId, refUid, `RefUser${i}`, `ref_${refUid}`, nowSeed);
+    }
+  }
+
   // ==========================================================================
   // UPGRADE 1: ADMIN-CONTROLLED WITHDRAWAL COOLDOWN (30m, 1h, 3h, 6h, 12h, 24h, Disable)
   // ==========================================================================

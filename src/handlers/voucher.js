@@ -5,6 +5,7 @@
 import { DIVIDER, buildHeader } from '../animations.js';
 import {
   ACTIVITY_ACTIONS,
+  GOOGLE_PLAY_FIXED_VALUE_PAISE,
   VOUCHER_CATEGORY_LIST,
   escapeHtml,
   formatINR,
@@ -50,6 +51,7 @@ export async function handleAdminAddVoucherMenu(env, adminId, chatId, messageId 
   const text =
     `${buildHeader('➕', 'BULK ADD VOUCHERS')}\n` +
     `💵 <b>Current Default Voucher Value:</b> <b>${formatINR(settings.defaultVoucherValuePaise)}</b>\n` +
+    `🎮 <b>Google Play Redeem Codes:</b> <b>₹10.00 Only</b>\n` +
     `<i>(You can change default voucher value anytime in ⚙️ Settings)</i>\n\n` +
     `👇 Select the voucher category you want to restock:`;
 
@@ -76,10 +78,14 @@ export async function handleAdminAddVoucherCategory(env, callbackQuery, category
   }
 
   const settings = await getSettings(env);
+  const batchValuePaise =
+    categoryKey === 'google_play'
+      ? GOOGLE_PLAY_FIXED_VALUE_PAISE
+      : settings.defaultVoucherValuePaise;
   await setUserState(env, adminId, {
     type: 'admin_voucher_title',
     category: categoryKey,
-    valuePaise: settings.defaultVoucherValuePaise,
+    valuePaise: batchValuePaise,
     title: '',
     description: '',
   });
@@ -90,7 +96,7 @@ export async function handleAdminAddVoucherCategory(env, callbackQuery, category
     chatId,
     `${buildHeader('🏷️', `GIFT CODE NAME — ${cat.shortName.toUpperCase()}`)}\n` +
       `🎟️ <b>Category:</b> ${cat.emoji} ${escapeHtml(cat.name)}\n` +
-      `💵 <b>Value per Voucher:</b> <b>${formatINR(settings.defaultVoucherValuePaise)}</b>\n` +
+      `💵 <b>Value per Voucher:</b> <b>${formatINR(batchValuePaise)}</b>\n` +
       `${DIVIDER}\n` +
       `Enter a <b>Gift Code Name / Title</b> for this batch so users and admins know what this code is for:\n` +
       `• <i>Examples:</i> <code>Diwali Special</code>, <code>Google Play ₹10</code>, <code>Special Event Code</code>\n\n` +

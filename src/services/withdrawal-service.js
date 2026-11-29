@@ -4,6 +4,8 @@
 
 import {
   ACTIVITY_ACTIONS,
+  DEVICE_VERIFICATION_STATUS,
+  GOOGLE_PLAY_FIXED_VALUE_PAISE,
   formatCountdown,
   formatINR,
   formatIST,
@@ -15,11 +17,13 @@ import {
 import {
   countAvailableVouchersByCategory,
   executeApproveWithdrawalTransaction,
+  executeClaimGooglePlayCodeTransaction,
   executeCreateWithdrawalTransaction,
   executeRejectWithdrawalTransaction,
   getSettings,
   getUser,
   getUserActivePendingWithdrawal,
+  getUserWithdrawalReferralEligibility,
   getWithdrawal,
   saveUser,
 } from '../database.js';
@@ -42,7 +46,17 @@ import {
 } from './voucher-service.js';
 
 /**
- * Validate whether a user can submit a new withdrawal request for a category.
+ * Validate whether a user can submit a new withdrawal request or claim a redeem code for a category.
+ * Enforces:
+ *   1. Account status & device conflict security check
+ *   2. Verified referral requirements based on actual successful withdrawal history:
+ *      - 1st withdrawal (0 approved withdrawals): >= 5 verified referrals
+ *      - 2nd withdrawal (1 approved withdrawal): >= 6 total verified referrals (5 + 1 additional, NOT 11)
+ *      - 3rd+ withdrawal: preserves existing configured rules without inventing new thresholds
+ *   3. Single pending withdrawal lock
+ *   4. Admin-configured withdrawal cooldown
+ *   5. Sufficient available balance (strictly ₹10 = 1000 paise for Google Play)
+ *   6. Live voucher stock availability before any balance deduction
  */
 export async function validateWithdrawalEligibility(env, user, categoryKey = null) {
   if (!user) {
@@ -51,16 +65,28 @@ export async function validateWithdrawalEligibility(env, user, categoryKey = nul
   if (user.status === 'banned') {
     return { ok: false, error: '🚫 Your account has been restricted. Contact support.' };
   }
+  if (user.deviceVerificationStatus === DEVICE_VERIFICATION_STATUS.REJECTED) {
+    return {
+      ok: false,
+      error:
+        '🚨 <b>DEVICE SECURITY ALERT</b> — Multiple accounts detected on this device. Protected actions are blocked.',
+    };
+  }
 
   const settings = await getSettings(env);
+  const isGooglePlay = categoryKey === 'google_play';
   const minWithdrawalPaise =
     user.customMinWithdrawalPaise !== null &&
     user.customMinWithdrawalPaise !== undefined &&
     Number(user.customMinWithdrawalPaise) > 0
       ? Math.max(100, Number(user.customMinWithdrawalPaise))
       : Math.max(100, Number(settings.minWithdrawalPaise || 1000));
-  const voucherValuePaise = Math.max(100, Number(settings.defaultVoucherValuePaise || 1000));
-  const requiredPaise = Math.max(minWithdrawalPaise, voucherValuePaise);
+  const voucherValuePaise = isGooglePlay
+    ? GOOGLE_PLAY_FIXED_VALUE_PAISE
+    : Math.max(100, Number(settings.defaultVoucherValuePaise || 1000));
+  const requiredPaise = isGooglePlay
+    ? Math.max(GOOGLE_PLAY_FIXED_VALUE_PAISE, minWithdrawalPaise)
+    : Math.max(minWithdrawalPaise, voucherValuePaise);
 
   // Check active pending withdrawal in D1 (single source of truth)
   const existingPending = await getUserActivePendingWithdrawal(env, user.id);
@@ -109,19 +135,33 @@ export async function validateWithdrawalEligibility(env, user, categoryKey = nul
     }
   }
 
-  // Check sufficient available balance
-  if (Number(user.balancePaise || 0) < requiredPaise) {
+  // Enforce Verified Referral Requirements based on actual successful withdrawal history
+  const refEligibility = await getUserWithdrawalReferralEligibility(env, user.id, settings);
+  if (!refEligibility.eligible) {
+    const ordinalLabel =
+      refEligibility.nextWithdrawalNumber === 1
+        ? '1st Withdrawal'
+        : refEligibility.nextWithdrawalNumber === 2
+        ? '2nd Withdrawal'
+        : `Withdrawal #${refEligibility.nextWithdrawalNumber}`;
     return {
       ok: false,
+      insufficientReferrals: true,
+      withdrawalNumber: refEligibility.nextWithdrawalNumber,
+      successfulWithdrawals: refEligibility.successfulWithdrawals,
+      verifiedReferrals: refEligibility.verifiedReferrals,
+      requiredVerifiedReferrals: refEligibility.requiredVerifiedReferrals,
+      additionalReferralsRequired: refEligibility.additionalReferralsRequired,
       error:
-        `⚠️ <b>Insufficient Available Balance</b>\n\n` +
-        `💰 Your Available Balance: <b>${formatINR(user.balancePaise)}</b>\n` +
-        `📌 Minimum Required: <b>${formatINR(requiredPaise)}</b>\n\n` +
-        `Invite friends or claim your daily bonus to reach the minimum!`,
+        `👥 <b>Verified Referrals Required (${ordinalLabel})</b>\n\n` +
+        `• <b>Your Verified Referrals:</b> <b>${refEligibility.verifiedReferrals}</b>\n` +
+        `• <b>Total Required for ${ordinalLabel}:</b> <b>${refEligibility.requiredVerifiedReferrals}</b>\n` +
+        `• <b>Additional Verified Referrals Needed:</b> <b>${refEligibility.additionalReferralsRequired}</b>\n\n` +
+        `<i>Only genuinely verified referrals count toward withdrawal eligibility. Invite friends via 👥 Refer & Earn!</i>`,
     };
   }
 
-  // If a specific category is selected, verify stock availability
+  // If a specific category is selected, verify stock availability BEFORE deducting or checking balance
   if (categoryKey) {
     const cat = getCategoryMeta(categoryKey);
     if (!cat) {
@@ -131,9 +171,23 @@ export async function validateWithdrawalEligibility(env, user, categoryKey = nul
     if (availableCount <= 0) {
       return {
         ok: false,
-        error: `🔴 <b>${cat.name}</b> is currently <b>OUT OF STOCK</b>.\n\nPlease choose another available category or check back soon.`,
+        outOfStock: true,
+        error: `🔴 <b>${cat.name}</b> is currently <b>OUT OF STOCK</b>.\n\nYour balance was not deducted. Please choose another available category or check back soon.`,
       };
     }
+  }
+
+  // Check sufficient available balance
+  if (Number(user.balancePaise || 0) < requiredPaise) {
+    return {
+      ok: false,
+      insufficientBalance: true,
+      error:
+        `⚠️ <b>Insufficient Available Balance</b>\n\n` +
+        `💰 Your Available Balance: <b>${formatINR(user.balancePaise)}</b>\n` +
+        `📌 Minimum Required: <b>${formatINR(requiredPaise)}</b>\n\n` +
+        `Invite friends or claim your daily bonus to reach the minimum!`,
+    };
   }
 
   return {
@@ -142,25 +196,94 @@ export async function validateWithdrawalEligibility(env, user, categoryKey = nul
     minWithdrawalPaise,
     voucherValuePaise,
     cooldownMinutes,
+    withdrawalNumber: refEligibility.nextWithdrawalNumber,
+    successfulWithdrawals: refEligibility.successfulWithdrawals,
+    verifiedReferrals: refEligibility.verifiedReferrals,
+    requiredVerifiedReferrals: refEligibility.requiredVerifiedReferrals,
+    additionalReferralsRequired: refEligibility.additionalReferralsRequired,
+  };
+}
+
+/**
+ * Atomically claim and assign a ₹10 (1000 paise) Google Play redeem code to an eligible user.
+ * - Requires at least ₹10 (1000 paise) available balance
+ * - Requires verified referral eligibility (5 for 1st withdrawal, 6 for 2nd withdrawal)
+ * - Deducts exactly ₹10 (1000 paise) atomically when a code is assigned
+ * - Assigns each code to only one user and never exposes unclaimed codes
+ * - If stock is empty, returns a clear out-of-stock message without deducting balance
+ */
+export async function claimGooglePlayRedeemCode(env, userId) {
+  const uid = String(
+    typeof userId === 'object' && userId !== null ? userId.id || userId.userId : userId
+  );
+  const user = await getUser(env, uid);
+  const check = await validateWithdrawalEligibility(env, user, 'google_play');
+  if (!check.ok) {
+    return check;
+  }
+
+  const cooldownMs = Math.max(0, Number(check.cooldownMinutes || 0)) * 60 * 1000;
+  const now = Date.now();
+  const txRes = await executeClaimGooglePlayCodeTransaction(env, {
+    user,
+    cooldownMs,
+    now,
+  });
+
+  if (!txRes.ok) {
+    return txRes;
+  }
+
+  await logWithdrawalApprovedEvent(env, {
+    withdrawal: txRes.withdrawal,
+    voucher: txRes.voucher,
+    adminId: 'SYSTEM_INSTANT',
+  });
+
+  await notifyUserWithdrawalApproved(env, txRes.withdrawal, txRes.voucher);
+  await checkAndTriggerLowStockAlert(env, 'google_play', txRes.remainingStock);
+
+  return {
+    ok: true,
+    withdrawal: txRes.withdrawal,
+    voucher: {
+      id: txRes.voucher.id,
+      code: txRes.voucher.code,
+      category: txRes.voucher.category,
+      valuePaise: txRes.voucher.valuePaise,
+      title: txRes.voucher.title || '',
+      description: txRes.voucher.description || '',
+      deliveredAt: txRes.voucher.deliveredAt,
+    },
+    code: txRes.voucher.code,
+    voucherCode: txRes.voucher.code,
+    amountPaise: GOOGLE_PLAY_FIXED_VALUE_PAISE,
+    updatedUser: txRes.user,
+    remainingStock: txRes.remainingStock,
   };
 }
 
 /**
  * Create a new manual-approval pending withdrawal request and atomically reserve user balance.
  * Protected by D1 CHECK(balance_paise >= 0), partial UNIQUE index on pending withdrawals,
- * server-side cooldown enforcement, and immutable ledger entry in a single atomic batch.
- * Never delivers a voucher here!
+ * server-side cooldown enforcement, verified referral check, stock check, and immutable ledger entry.
  */
 export async function createWithdrawalRequest(env, userId, categoryKey) {
-  const uid = String(typeof userId === 'object' && userId !== null ? userId.id : userId);
+  const resolvedCategory =
+    categoryKey ||
+    (typeof userId === 'object' && userId !== null ? userId.category || userId.categoryKey : null);
+  const uid = String(
+    typeof userId === 'object' && userId !== null ? userId.id || userId.userId : userId
+  );
   const user = await getUser(env, uid);
-  const check = await validateWithdrawalEligibility(env, user, categoryKey);
+  const check = await validateWithdrawalEligibility(env, user, resolvedCategory);
   if (!check.ok) {
     return check;
   }
 
   const requestId = generateId('WD');
-  const amountPaise = check.amountPaise;
+  const amountPaise =
+    resolvedCategory === 'google_play' ? GOOGLE_PLAY_FIXED_VALUE_PAISE : check.amountPaise;
   const balanceSnapshotPaise = Number(user.balancePaise || 0);
   const now = Date.now();
   const cooldownMs = Math.max(0, Number(check.cooldownMinutes || 0)) * 60 * 1000;
@@ -171,7 +294,7 @@ export async function createWithdrawalRequest(env, userId, categoryKey) {
     username: user.username || '',
     userName: formatUserName(user),
     amountPaise,
-    category: categoryKey,
+    category: resolvedCategory,
     status: 'pending', // pending | approved | rejected
     createdAt: now,
     processedAt: null,
@@ -188,10 +311,10 @@ export async function createWithdrawalRequest(env, userId, categoryKey) {
     await logBotErrorEvent(env, {
       category: 'FINANCIAL_OP_FAILED',
       summary: `Withdrawal request creation failed: ${txResult.error}`,
-      context: `user=${uid} category=${categoryKey} amountPaise=${amountPaise}`,
+      context: `user=${uid} category=${resolvedCategory} amountPaise=${amountPaise}`,
       dedupId: `wd_create_fail:${requestId}`,
     });
-    return { ok: false, error: txResult.error };
+    return { ok: false, outOfStock: txResult.outOfStock || false, error: txResult.error };
   }
 
   // Notify Owner & Admins immediately and log to PnA X Logs
@@ -200,6 +323,7 @@ export async function createWithdrawalRequest(env, userId, categoryKey) {
 
   return {
     ok: true,
+    withdrawalId: withdrawal.id,
     withdrawal,
     updatedUser: txResult.user,
   };

@@ -17,6 +17,8 @@ import {
 } from '../config.js';
 import {
   clearUserState,
+  executeClaimPromoGiftTransaction,
+  getPromoGiftCampaignStatus,
   getSettings,
   getUser,
   getUserState,
@@ -183,6 +185,8 @@ export async function handleUserLedgerView(env, tgUser, chatId, messageId = null
       let label = LEDGER_LABELS[e.entryType] || e.entryType;
       if (e.referenceType === 'transfer') {
         label = e.direction === 'debit' ? '💸 Balance Transfer Sent' : '💰 Balance Transfer Received';
+      } else if (e.referenceType === 'promo_gift') {
+        label = '🎁 Promo Gift Claimed';
       }
       const sign =
         e.direction === 'credit' ? '+' : e.direction === 'debit' ? '-' : '• ';
@@ -592,4 +596,116 @@ export async function handleUpdateChannelView(env, tgUser, chatId) {
     reply_markup: updateChannelInlineKeyboard(channelUrl),
   });
 }
+
+// ============================================================================
+// 🎁 CLAIM GIFT WORKFLOW (PNAFIRST20 — ₹3 Reward, First 20 Unique Users)
+// ============================================================================
+
+export async function handleClaimGiftStart(env, tgUser, chatId) {
+  const access = await ensureUserAccess(env, tgUser, chatId);
+  if (!access.allowed) return;
+
+  const user = access.user;
+  const status = await getPromoGiftCampaignStatus(env, 'PNAFIRST20', user.id);
+
+  await setUserState(env, user.id, {
+    type: 'user_claim_gift_code',
+  });
+
+  const statusLine = status.limitReached
+    ? `🔴 <b>Campaign Status:</b> <b>Gift limit reached.</b> (0 / ${status.maxClaims} remaining)\n`
+    : `🟢 <b>Remaining Gift Claims:</b> <b>${status.remainingClaims} / ${status.maxClaims}</b>\n`;
+
+  const userClaimLine = status.userClaimed
+    ? `✅ <b>Your Status:</b> Already claimed <code>PNAFIRST20</code> (+${formatINR(status.rewardPaise)})\n`
+    : `🎁 <b>Your Status:</b> Not claimed yet\n`;
+
+  const text =
+    `${buildHeader('🎁', 'CLAIM GIFT CODE')}\n` +
+    `🏦 <b>Your Available Balance:</b> <b>${formatINR(user.balancePaise)}</b>\n` +
+    `💰 <b>Gift Reward:</b> <b>${formatINR(status.rewardPaise || 300)}</b>\n` +
+    statusLine +
+    userClaimLine +
+    `${DIVIDER}\n` +
+    `👇 Enter your gift code below (e.g. <code>PNAFIRST20</code>):\n` +
+    `<i>Tap ❌ Cancel anytime to return to the Main Menu.</i>`;
+
+  await sendMessage(env, chatId, text, {
+    reply_markup: cancelInputKeyboard(false),
+  });
+}
+
+export async function handleClaimGiftCodeInput(env, message) {
+  const tgUser = message.from;
+  const userId = String(tgUser.id);
+  const chatId = message.chat.id;
+
+  const access = await ensureUserAccess(env, tgUser, chatId);
+  if (!access.allowed) {
+    await clearUserState(env, userId);
+    return;
+  }
+
+  const rawCode = String(message.text || '').trim();
+  const res = await executeClaimPromoGiftTransaction(env, {
+    userId,
+    code: rawCode,
+  });
+
+  if (res.ok) {
+    await clearUserState(env, userId);
+    const text =
+      `${buildHeader('🎉', 'GIFT CLAIMED SUCCESSFULLY')}\n` +
+      `🎁 <b>Gift Code:</b> <code>${escapeHtml(res.code)}</code>\n` +
+      `💰 <b>Reward Credited:</b> <b>+${formatINR(res.rewardPaise)}</b>\n` +
+      `🏦 <b>Your New Balance:</b> <b>${formatINR(res.user.balancePaise)}</b>\n` +
+      `🎟️ <b>Remaining Gift Claims:</b> <b>${res.remainingClaims} / ${res.maxClaims}</b>\n` +
+      `🆔 <b>Claim ID:</b> <code>${escapeHtml(res.claimId)}</code>`;
+
+    await sendMessage(env, chatId, text, {
+      reply_markup: mainMenuKeyboard(access.isAdminUser),
+    });
+    return;
+  }
+
+  if (res.limitReached) {
+    await clearUserState(env, userId);
+    const text =
+      `${buildHeader('🔴', 'GIFT LIMIT REACHED')}\n` +
+      `❌ <b>Gift limit reached.</b>\n` +
+      `${DIVIDER}\n` +
+      `🎟️ <b>Remaining Gift Claims:</b> <b>0 / ${res.maxClaims || 20}</b>\n` +
+      `All ${res.maxClaims || 20} available claims for <code>${escapeHtml(res.code || 'PNAFIRST20')}</code> have been used.`;
+
+    await sendMessage(env, chatId, text, {
+      reply_markup: mainMenuKeyboard(access.isAdminUser),
+    });
+    return;
+  }
+
+  if (res.alreadyClaimed) {
+    await clearUserState(env, userId);
+    const text =
+      `${buildHeader('⚠️', 'GIFT ALREADY CLAIMED')}\n` +
+      `${escapeHtml(res.error)}\n` +
+      `${DIVIDER}\n` +
+      `🎟️ <b>Remaining Gift Claims:</b> <b>${res.remainingClaims} / ${res.maxClaims}</b>`;
+
+    await sendMessage(env, chatId, text, {
+      reply_markup: mainMenuKeyboard(access.isAdminUser),
+    });
+    return;
+  }
+
+  // Invalid code attempt (does not increment claimed count; keeps state active so user can retry or cancel)
+  await sendMessage(
+    env,
+    chatId,
+    `${escapeHtml(res.error || '❌ Invalid gift code.')}\n\nPlease enter a valid gift code (e.g. <code>PNAFIRST20</code>) or tap <b>❌ Cancel</b>.`,
+    {
+      reply_markup: cancelInputKeyboard(false),
+    }
+  );
+}
+
 

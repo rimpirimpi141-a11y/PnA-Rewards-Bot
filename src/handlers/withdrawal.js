@@ -12,9 +12,14 @@ import {
   formatWithdrawalCooldownLabel,
   getCategoryMeta,
 } from '../config.js';
-import { getAllCategoryStockSummary, getSettings } from '../database.js';
+import {
+  getAllCategoryStockSummary,
+  getSettings,
+  getUserWithdrawalReferralEligibility,
+} from '../database.js';
 import { withdrawCategoriesKeyboard, withdrawConfirmKeyboard } from '../keyboards.js';
 import {
+  claimGooglePlayRedeemCode,
   createWithdrawalRequest,
   validateWithdrawalEligibility,
 } from '../services/withdrawal-service.js';
@@ -22,15 +27,16 @@ import { answerCallbackQuery, editOrSend } from '../telegram.js';
 import { ensureUserAccess } from './start.js';
 
 /**
- * 💸 Withdraw main screen showing live stock for every voucher category.
+ * 💸 Withdraw main screen showing live stock for every voucher category and verified referral status.
  */
 export async function handleWithdrawMenu(env, tgUser, chatId, messageId = null) {
   const access = await ensureUserAccess(env, tgUser, chatId);
   if (!access.allowed) return;
 
-  const [settings, stockSummary] = await Promise.all([
+  const [settings, stockSummary, refEligibility] = await Promise.all([
     getSettings(env),
     getAllCategoryStockSummary(env),
+    getUserWithdrawalReferralEligibility(env, access.user.id),
   ]);
 
   const minReqPaise = Math.max(settings.minWithdrawalPaise, settings.defaultVoucherValuePaise);
@@ -56,23 +62,38 @@ export async function handleWithdrawMenu(env, tgUser, chatId, messageId = null) 
     }
   }
 
+  const ordinalLabel =
+    refEligibility.nextWithdrawalNumber === 1
+      ? '1st Withdrawal'
+      : refEligibility.nextWithdrawalNumber === 2
+      ? '2nd Withdrawal'
+      : `Withdrawal #${refEligibility.nextWithdrawalNumber}`;
+  const referralRequirementLine =
+    refEligibility.requiredVerifiedReferrals > 0
+      ? refEligibility.eligible
+        ? `👥 <b>Verified Referrals (${ordinalLabel}):</b> <b>${refEligibility.verifiedReferrals} / ${refEligibility.requiredVerifiedReferrals}</b> ✅ (0 additional needed)\n`
+        : `👥 <b>Verified Referrals (${ordinalLabel}):</b> <b>${refEligibility.verifiedReferrals} / ${refEligibility.requiredVerifiedReferrals}</b> (<b>${refEligibility.additionalReferralsRequired}</b> more needed)\n`
+      : `👥 <b>Verified Referrals:</b> <b>${refEligibility.verifiedReferrals}</b> ✅\n`;
+
   const stockLines = VOUCHER_CATEGORY_LIST.map((cat) => {
     const info = stockSummary.categories[cat.key];
     const badge = info.inStock ? '🟢 IN STOCK' : '🔴 OUT OF STOCK';
-    return `${cat.emoji} <b>${cat.name}:</b> ${badge} (<b>${info.availableCount}</b>)`;
+    const valTag = cat.key === 'google_play' ? ' (₹10)' : '';
+    return `${cat.emoji} <b>${cat.name}${valTag}:</b> ${badge} (<b>${info.availableCount}</b>)`;
   }).join('\n');
 
   const ruleText =
     cooldownMs > 0
-      ? `Manual admin approval • Max 1 withdrawal per ${cooldownLabel.toLowerCase()}`
-      : `Manual admin approval • No withdrawal cooldown`;
+      ? `1st withdrawal: 5 verified referrals • 2nd withdrawal: 6 total verified referrals • Max 1 per ${cooldownLabel.toLowerCase()}`
+      : `1st withdrawal: 5 verified referrals • 2nd withdrawal: 6 total verified referrals • No withdrawal cooldown`;
 
   const text =
     `${buildHeader('💸', 'WITHDRAW REWARDS')}\n` +
     `💰 <b>Available Balance:</b> <b>${formatINR(access.user.balancePaise)}</b>\n` +
     `⏳ <b>Pending Withdrawal:</b> <b>${formatINR(access.user.pendingWithdrawalPaise)}</b>\n` +
     `📌 <b>Minimum Withdrawal:</b> <b>${formatINR(minReqPaise)}</b>\n` +
-    `🎟️ <b>Voucher Value:</b> <b>${formatINR(settings.defaultVoucherValuePaise)}</b>\n` +
+    `🎟️ <b>Voucher Value:</b> <b>${formatINR(settings.defaultVoucherValuePaise)}</b> (Google Play: <b>₹10.00</b>)\n` +
+    referralRequirementLine +
     `🕒 <b>Withdrawal Cooldown:</b> <b>${cooldownLabel}</b>\n` +
     cooldownInfoLine +
     `${DIVIDER}\n` +
@@ -129,8 +150,60 @@ export async function handleWithdrawCategorySelect(env, callbackQuery, categoryK
     `🎁 If rejected, 100% of the reserved amount is refunded automatically.\n\n` +
     `👇 Tap <b>Confirm Withdrawal Request</b> to submit:`;
 
+  const confirmMarkup =
+    categoryKey === 'google_play'
+      ? {
+          inline_keyboard: [
+            [{ text: '🎮 Claim ₹10 Google Play Code Now', callback_data: 'wd:gplay_claim' }],
+            [{ text: '✅ Confirm Withdrawal Request', callback_data: 'wd:confirm:google_play' }],
+            [{ text: '⬅️ Change Category', callback_data: 'usr:withdraw' }],
+          ],
+        }
+      : withdrawConfirmKeyboard(categoryKey);
+
   await editOrSend(env, chatId, msgId, text, {
-    reply_markup: withdrawConfirmKeyboard(categoryKey),
+    reply_markup: confirmMarkup,
+  });
+}
+
+/**
+ * Handle instant Google Play ₹10 code claim (`wd:gplay_claim`).
+ */
+export async function handleGooglePlayInstantClaim(env, callbackQuery) {
+  const tgUser = callbackQuery.from;
+  const chatId = callbackQuery.message?.chat?.id || tgUser.id;
+  const msgId = callbackQuery.message?.message_id;
+
+  const access = await ensureUserAccess(env, tgUser, chatId);
+  if (!access.allowed) {
+    await answerCallbackQuery(env, callbackQuery.id, 'Verification required.', true);
+    return;
+  }
+
+  await answerCallbackQuery(env, callbackQuery.id, '⏳ Claiming ₹10 Google Play Redeem Code...');
+
+  const res = await claimGooglePlayRedeemCode(env, access.user.id);
+  if (!res.ok) {
+    await editOrSend(env, chatId, msgId, `${buildHeader('❌', 'REDEEM FAILED')}\n${res.error}`, {
+      reply_markup: {
+        inline_keyboard: [[{ text: '⬅️ Back to Withdraw', callback_data: 'usr:withdraw' }]],
+      },
+    });
+    return;
+  }
+
+  const text =
+    `${buildHeader('🎮', 'GOOGLE PLAY ₹10 REDEEM CODE CLAIMED')}\n` +
+    `🔑 <b>Redeem Code:</b> <code>${escapeHtml(res.code)}</code>\n` +
+    `💸 <b>Amount Deducted:</b> <b>${formatINR(res.amountPaise)}</b>\n` +
+    `💰 <b>Remaining Balance:</b> <b>${formatINR(res.updatedUser.balancePaise)}</b>\n` +
+    `🆔 <b>Transaction ID:</b> <code>${escapeHtml(res.withdrawal.id)}</code>\n` +
+    `🕒 <b>Claimed At:</b> ${formatIST(res.withdrawal.processedAt, env)}`;
+
+  await editOrSend(env, chatId, msgId, text, {
+    reply_markup: {
+      inline_keyboard: [[{ text: '🎟️ My Vouchers & Withdrawals', callback_data: 'usr:history' }]],
+    },
   });
 }
 
