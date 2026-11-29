@@ -50,6 +50,12 @@ import {
   handleBalanceView,
   handleProfileView,
   handleSupportView,
+  handleTransferAmountInput,
+  handleTransferAmountPresetCallback,
+  handleTransferCancelCallback,
+  handleTransferConfirmCallback,
+  handleTransferRecipientInput,
+  handleTransferStart,
   handleUpdateChannelView,
   handleUserHistoryView,
   handleUserLedgerView,
@@ -173,7 +179,7 @@ async function handleCallbackQuery(env, callbackQuery, ctx) {
     return;
   }
 
-  // Global user access control (force-join + device verification generation check)
+  // Global user access control (force-join + device verification check)
   const access = await ensureUserAccess(env, tgUser, chatId);
   if (!access.allowed) {
     await answerCallbackQuery(env, callbackQuery.id, '🛡️ Device verification required to continue.', true);
@@ -200,6 +206,12 @@ async function handleCallbackQuery(env, callbackQuery, ctx) {
   if (data === 'usr:balance') {
     await answerCallbackQuery(env, callbackQuery.id);
     await handleBalanceView(env, tgUser, chatId, msgId);
+    return;
+  }
+
+  if (data === 'usr:transfer') {
+    await answerCallbackQuery(env, callbackQuery.id);
+    await handleTransferStart(env, tgUser, chatId, msgId);
     return;
   }
 
@@ -242,6 +254,24 @@ async function handleCallbackQuery(env, callbackQuery, ctx) {
   if (data === 'usr:withdraw') {
     await answerCallbackQuery(env, callbackQuery.id);
     await handleWithdrawMenu(env, tgUser, chatId, msgId);
+    return;
+  }
+
+  // User-to-User Balance Transfer callbacks (`trf:*`)
+  if (data.startsWith('trf:amt:')) {
+    const amountPaise = Number(data.slice('trf:amt:'.length));
+    await handleTransferAmountPresetCallback(env, callbackQuery, amountPaise);
+    return;
+  }
+
+  if (data.startsWith('trf:confirm:')) {
+    const opId = data.slice('trf:confirm:'.length);
+    await handleTransferConfirmCallback(env, callbackQuery, opId);
+    return;
+  }
+
+  if (data === 'trf:cancel') {
+    await handleTransferCancelCallback(env, callbackQuery);
     return;
   }
 
@@ -365,8 +395,8 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // Global user access control (force-join + device verification generation check)
-  // for ANY message, command, menu button, or feature action (including admins and owner).
+  // Global user access control (force-join + device verification check)
+  // for ANY message, command, menu button, or feature action.
   const access = await ensureUserAccess(env, tgUser, chatId);
   if (!access.allowed) {
     return;
@@ -410,12 +440,20 @@ async function handleMessage(env, message) {
     return;
   }
 
-  // Check active multi-step conversation state (e.g., bulk vouchers, broadcast, force-join setup)
+  // Check active multi-step conversation state (e.g., bulk vouchers, broadcast, user transfers)
   const state = await getUserState(env, userId);
   if (state) {
     if (state.type?.startsWith('admin_')) {
       const handled = await handleAdminStateInput(env, message, state);
       if (handled) return;
+    }
+    if (state.type === 'user_transfer_recipient') {
+      await handleTransferRecipientInput(env, message);
+      return;
+    }
+    if (state.type === 'user_transfer_amount') {
+      await handleTransferAmountInput(env, message, state);
+      return;
     }
     await clearUserState(env, userId);
   }
@@ -425,6 +463,11 @@ async function handleMessage(env, message) {
     case MENU_BUTTONS.BALANCE:
     case '/balance':
       await handleBalanceView(env, tgUser, chatId);
+      return;
+
+    case MENU_BUTTONS.TRANSFER:
+    case '/transfer':
+      await handleTransferStart(env, tgUser, chatId);
       return;
 
     case MENU_BUTTONS.REFER:

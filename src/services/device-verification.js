@@ -1627,18 +1627,22 @@ export async function handleDeviceVerifySubmit(request, env) {
   }
 
   try {
-    const statusHeadline =
-      risk.verdict === DEVICE_VERIFICATION_STATUS.PENDING_REVIEW
-        ? '⏳ <b>Device Verification Under Review</b>'
-        : '🛡️ <b>Additional Security Review Required</b>';
+    const isRejected = risk.verdict === DEVICE_VERIFICATION_STATUS.REJECTED;
+    const statusHeadline = isRejected
+      ? '🚨 <b>DEVICE SECURITY ALERT</b>'
+      : '⏳ <b>Device Verification Under Review</b>';
+    const bodyCopy = isRejected
+      ? `🟥 <b>Multiple accounts detected on this device.</b>\nOnly one account per device is permitted. Please log in with your original account or contact support if you believe this is an error.`
+      : `Your device verification has been queued for administrator review to protect fair rewards.`;
+
     const userMsg =
       `${statusHeadline}\n` +
       `${DIVIDER}\n` +
-      `Your device verification has been queued for administrator review to protect fair rewards.\n` +
+      `${bodyCopy}\n\n` +
       `🆔 <b>Reference ID:</b> <code>${escapeHtml(pendingReview?.id || verificationId)}</code>\n\n` +
       `• Your account has not been charged or deleted.\n` +
       `• Any pending referral will be reviewed by an admin before crediting.\n` +
-      `• If you used a VPN or temporary browser, disable it and tap retry in the Mini App.`;
+      `• If you believe this is a mistake, share your Reference ID with Support.`;
 
     await sendMessage(env, userId, userMsg);
   } catch {
@@ -1656,10 +1660,11 @@ export async function handleDeviceVerifySubmit(request, env) {
     reviewId: pendingReview?.id || saveRes.reviewId || null,
     verificationToken,
     canRetry: risk.verdict === DEVICE_VERIFICATION_STATUS.PENDING_REVIEW,
+    alertType: risk.verdict === DEVICE_VERIFICATION_STATUS.REJECTED ? 'DEVICE_SECURITY_ALERT' : 'SECURITY_REVIEW',
     message:
       risk.verdict === DEVICE_VERIFICATION_STATUS.PENDING_REVIEW
         ? 'Your verification is under security review. An admin can review and approve it, or you can retry after disabling VPN/incognito.'
-        : 'Verification could not be completed automatically due to high duplicate-device or automation signals. An administrator can review your reference ID.',
+        : '🚨 DEVICE SECURITY ALERT: Multiple accounts detected on this device. Only one account per device is permitted. Please log in with your original account or contact support if you believe this is an error.',
   });
 }
 

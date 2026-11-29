@@ -102,14 +102,20 @@ function mapUserRow(row) {
   };
 }
 
-function mapVoucherRow(row) {
+function mapVoucherRow(row, metadataMap = null) {
   if (!row) return null;
+  const id = String(row.id);
+  const meta = metadataMap && metadataMap[id] ? metadataMap[id] : null;
+  const rowTitle = row.title !== undefined && row.title !== null ? String(row.title) : '';
+  const rowDesc = row.description !== undefined && row.description !== null ? String(row.description) : '';
   return {
-    id: String(row.id),
+    id,
     code: String(row.code),
     normalizedCode: String(row.normalized_code),
     category: String(row.category),
     valuePaise: toNonNegInt(row.value_paise),
+    title: rowTitle || (meta?.title ? String(meta.title) : ''),
+    description: rowDesc || (meta?.description ? String(meta.description) : ''),
     status: String(row.status),
     addedAt: toInt(row.added_at),
     addedBy: String(row.added_by),
@@ -124,14 +130,20 @@ function mapVoucherRow(row) {
   };
 }
 
-function mapVoucherHistoryRow(row) {
+function mapVoucherHistoryRow(row, metadataMap = null) {
   if (!row) return null;
+  const voucherId = String(row.voucher_id);
+  const meta = metadataMap && metadataMap[voucherId] ? metadataMap[voucherId] : null;
+  const rowTitle = row.title !== undefined && row.title !== null ? String(row.title) : '';
+  const rowDesc = row.description !== undefined && row.description !== null ? String(row.description) : '';
   return {
     id: String(row.id),
-    voucherId: String(row.voucher_id),
+    voucherId,
     code: String(row.code),
     category: String(row.category),
     valuePaise: toNonNegInt(row.value_paise),
+    title: rowTitle || (meta?.title ? String(meta.title) : ''),
+    description: rowDesc || (meta?.description ? String(meta.description) : ''),
     userId: String(row.user_id),
     username: row.username || '',
     userName: row.user_name || '',
@@ -1010,27 +1022,55 @@ export async function getVoucherIdByCode(env, code) {
   return row ? String(row.id) : null;
 }
 
-export async function getVoucher(env, voucherId) {
+export async function getVoucherMetadataMap(env) {
   const db = assertDB(env);
   const row = await db
-    .prepare('SELECT * FROM vouchers WHERE id = ?')
-    .bind(String(voucherId))
+    .prepare('SELECT value_json FROM settings WHERE key = ?')
+    .bind('voucher_metadata')
     .first();
-  return mapVoucherRow(row);
+  if (!row) return {};
+  return safeJsonParse(row.value_json, {}) || {};
+}
+
+export async function saveVoucherMetadataBatch(env, entriesMap) {
+  if (!entriesMap || typeof entriesMap !== 'object' || !Object.keys(entriesMap).length) return;
+  const db = assertDB(env);
+  const current = await getVoucherMetadataMap(env);
+  const merged = { ...current, ...entriesMap };
+  await db
+    .prepare(
+      `INSERT INTO settings (key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+    )
+    .bind('voucher_metadata', JSON.stringify(merged), Date.now())
+    .run();
+}
+
+export async function getVoucher(env, voucherId) {
+  const db = assertDB(env);
+  const [row, metaMap] = await Promise.all([
+    db.prepare('SELECT * FROM vouchers WHERE id = ?').bind(String(voucherId)).first(),
+    getVoucherMetadataMap(env),
+  ]);
+  return mapVoucherRow(row, metaMap);
 }
 
 export async function getAvailableVouchersByCategory(env, category, limit = 10) {
   const db = assertDB(env);
-  const res = await db
-    .prepare(
-      `SELECT * FROM vouchers
-       WHERE category = ? AND status = 'available'
-       ORDER BY added_at ASC, id ASC
-       LIMIT ?`
-    )
-    .bind(String(category), Math.max(1, toInt(limit, 10)))
-    .all();
-  return (res.results || []).map(mapVoucherRow);
+  const [res, metaMap] = await Promise.all([
+    db
+      .prepare(
+        `SELECT * FROM vouchers
+         WHERE category = ? AND status = 'available'
+         ORDER BY added_at ASC, id ASC
+         LIMIT ?`
+      )
+      .bind(String(category), Math.max(1, toInt(limit, 10)))
+      .all(),
+    getVoucherMetadataMap(env),
+  ]);
+  return (res.results || []).map((r) => mapVoucherRow(r, metaMap));
 }
 
 export async function countAvailableVouchersByCategory(env, category) {
@@ -1044,7 +1084,7 @@ export async function countAvailableVouchersByCategory(env, category) {
 
 /**
  * Bulk-insert normalized voucher rows with INSERT OR IGNORE on global UNIQUE(normalized_code, code_hash).
- * Uses chunked D1 batches for speed and atomicity.
+ * Uses chunked D1 batches for speed and atomicity, and persists optional title/description metadata.
  */
 export async function bulkInsertVouchers(env, records) {
   const db = assertDB(env);
@@ -1053,6 +1093,7 @@ export async function bulkInsertVouchers(env, records) {
   let addedCount = 0;
   let duplicateCount = 0;
   const CHUNK_SIZE = 40;
+  const addedMeta = {};
 
   for (let i = 0; i < records.length; i += CHUNK_SIZE) {
     const chunk = records.slice(i, i + CHUNK_SIZE);
@@ -1077,13 +1118,25 @@ export async function bulkInsertVouchers(env, records) {
     );
 
     const results = await db.batch(statements);
-    for (const res of results) {
+    for (let j = 0; j < results.length; j++) {
+      const res = results[j];
+      const v = chunk[j];
       if (Number(res?.meta?.changes ?? 0) > 0) {
         addedCount++;
+        if (v && (v.title || v.description)) {
+          addedMeta[v.id] = {
+            title: String(v.title || '').trim(),
+            description: String(v.description || '').trim(),
+          };
+        }
       } else {
         duplicateCount++;
       }
     }
+  }
+
+  if (Object.keys(addedMeta).length > 0) {
+    await saveVoucherMetadataBatch(env, addedMeta);
   }
 
   return { addedCount, duplicateCount };
@@ -1095,26 +1148,29 @@ export async function bulkInsertVouchers(env, records) {
  */
 export async function atomicReserveAvailableVoucher(env, category, userId, withdrawalRequestId) {
   const db = assertDB(env);
-  const row = await db
-    .prepare(
-      `UPDATE vouchers
-       SET status = 'reserved',
-           assigned_user_id = ?,
-           withdrawal_request_id = ?
-       WHERE id = (
-         SELECT id FROM vouchers
-         WHERE category = ? AND status = 'available'
-         ORDER BY added_at ASC, id ASC
-         LIMIT 1
-       )
-       AND status = 'available'
-       RETURNING *`
-    )
-    .bind(String(userId), String(withdrawalRequestId), String(category))
-    .first();
+  const [row, metaMap] = await Promise.all([
+    db
+      .prepare(
+        `UPDATE vouchers
+         SET status = 'reserved',
+             assigned_user_id = ?,
+             withdrawal_request_id = ?
+         WHERE id = (
+           SELECT id FROM vouchers
+           WHERE category = ? AND status = 'available'
+           ORDER BY added_at ASC, id ASC
+           LIMIT 1
+         )
+         AND status = 'available'
+         RETURNING *`
+      )
+      .bind(String(userId), String(withdrawalRequestId), String(category))
+      .first(),
+    getVoucherMetadataMap(env),
+  ]);
 
   if (!row) return null;
-  return mapVoucherRow(row);
+  return mapVoucherRow(row, metaMap);
 }
 
 /**
@@ -1140,18 +1196,21 @@ export async function releaseReservedVoucherRow(env, voucherId) {
  */
 export async function disableAvailableVoucherRow(env, voucherId, adminId, disabledAt = Date.now()) {
   const db = assertDB(env);
-  const row = await db
-    .prepare(
-      `UPDATE vouchers
-       SET status = 'disabled',
-           disabled_at = ?,
-           disabled_by = ?
-       WHERE id = ? AND status = 'available'
-       RETURNING *`
-    )
-    .bind(disabledAt, String(adminId), String(voucherId))
-    .first();
-  return mapVoucherRow(row);
+  const [row, metaMap] = await Promise.all([
+    db
+      .prepare(
+        `UPDATE vouchers
+         SET status = 'disabled',
+             disabled_at = ?,
+             disabled_by = ?
+         WHERE id = ? AND status = 'available'
+         RETURNING *`
+      )
+      .bind(disabledAt, String(adminId), String(voucherId))
+      .first(),
+    getVoucherMetadataMap(env),
+  ]);
+  return mapVoucherRow(row, metaMap);
 }
 
 export async function getAllCategoryStockSummary(env) {
@@ -1207,11 +1266,11 @@ export async function getAllCategoryStockSummary(env) {
 
 export async function getVoucherHistoryRecord(env, historyId) {
   const db = assertDB(env);
-  const row = await db
-    .prepare('SELECT * FROM voucher_history WHERE id = ?')
-    .bind(String(historyId))
-    .first();
-  return mapVoucherHistoryRow(row);
+  const [row, metaMap] = await Promise.all([
+    db.prepare('SELECT * FROM voucher_history WHERE id = ?').bind(String(historyId)).first(),
+    getVoucherMetadataMap(env),
+  ]);
+  return mapVoucherHistoryRow(row, metaMap);
 }
 
 export async function getVoucherHistoryPage(env, page = 1, pageSize = 5) {
@@ -1222,13 +1281,16 @@ export async function getVoucherHistoryPage(env, page = 1, pageSize = 5) {
   const safePage = Math.min(Math.max(1, Number(page) || 1), totalPages);
   const offset = (safePage - 1) * pageSize;
 
-  const res = await db
-    .prepare('SELECT * FROM voucher_history ORDER BY delivered_at DESC LIMIT ? OFFSET ?')
-    .bind(pageSize, offset)
-    .all();
+  const [res, metaMap] = await Promise.all([
+    db
+      .prepare('SELECT * FROM voucher_history ORDER BY delivered_at DESC LIMIT ? OFFSET ?')
+      .bind(pageSize, offset)
+      .all(),
+    getVoucherMetadataMap(env),
+  ]);
 
   return {
-    items: (res.results || []).map(mapVoucherHistoryRow),
+    items: (res.results || []).map((r) => mapVoucherHistoryRow(r, metaMap)),
     page: safePage,
     pageSize,
     total,
@@ -1238,18 +1300,21 @@ export async function getVoucherHistoryPage(env, page = 1, pageSize = 5) {
 
 export async function getUserVoucherHistory(env, telegramId, limit = 15) {
   const db = assertDB(env);
-  const res = await db
-    .prepare(
-      `SELECT * FROM voucher_history
-       WHERE user_id = ?
-       ORDER BY delivered_at DESC
-       LIMIT ?`
-    )
-    .bind(String(telegramId), Math.max(1, toInt(limit, 15)))
-    .all();
+  const [res, metaMap] = await Promise.all([
+    db
+      .prepare(
+        `SELECT * FROM voucher_history
+         WHERE user_id = ?
+         ORDER BY delivered_at DESC
+         LIMIT ?`
+      )
+      .bind(String(telegramId), Math.max(1, toInt(limit, 15)))
+      .all(),
+    getVoucherMetadataMap(env),
+  ]);
   // Strict per-user ownership isolation
   return (res.results || [])
-    .map(mapVoucherHistoryRow)
+    .map((r) => mapVoucherHistoryRow(r, metaMap))
     .filter((item) => String(item.userId) === String(telegramId));
 }
 
@@ -1342,6 +1407,28 @@ export async function executeCreateWithdrawalTransaction(env, withdrawal) {
   const safeAmount = toNonNegInt(withdrawal.amountPaise);
   const uid = String(withdrawal.userId);
   const ledgerId = generateId('LDG');
+  const cooldownMs = Math.max(0, toInt(withdrawal.cooldownMs, 0));
+  const now = toInt(withdrawal.createdAt, Date.now());
+  const minAllowedApprovedAt = cooldownMs > 0 ? now - cooldownMs : 0;
+
+  if (cooldownMs > 0) {
+    const uRow = await db
+      .prepare('SELECT last_approved_withdrawal_at FROM users WHERE telegram_id = ?')
+      .bind(uid)
+      .first();
+    if (
+      uRow &&
+      uRow.last_approved_withdrawal_at !== null &&
+      uRow.last_approved_withdrawal_at !== undefined &&
+      toInt(uRow.last_approved_withdrawal_at) > minAllowedApprovedAt
+    ) {
+      return {
+        ok: false,
+        cooldownActive: true,
+        error: '⏳ Withdrawal Cooldown is active. Please wait until your next eligible withdrawal time.',
+      };
+    }
+  }
 
   const statements = [
     db
@@ -1350,9 +1437,11 @@ export async function executeCreateWithdrawalTransaction(env, withdrawal) {
          SET balance_paise = balance_paise - ?,
              pending_withdrawal_paise = pending_withdrawal_paise + ?,
              active_pending_withdrawal_id = ?
-         WHERE telegram_id = ?`
+         WHERE telegram_id = ?
+           AND balance_paise >= ?
+           AND (? = 0 OR last_approved_withdrawal_at IS NULL OR last_approved_withdrawal_at <= ?)`
       )
-      .bind(safeAmount, safeAmount, withdrawal.id, uid),
+      .bind(safeAmount, safeAmount, withdrawal.id, uid, safeAmount, cooldownMs, minAllowedApprovedAt),
 
     db
       .prepare(
@@ -1368,7 +1457,7 @@ export async function executeCreateWithdrawalTransaction(env, withdrawal) {
         String(withdrawal.userName || ''),
         safeAmount,
         String(withdrawal.category),
-        toInt(withdrawal.createdAt),
+        now,
         toNonNegInt(withdrawal.userBalanceSnapshotPaise)
       ),
 
@@ -1391,13 +1480,19 @@ export async function executeCreateWithdrawalTransaction(env, withdrawal) {
         safeAmount,
         withdrawal.id,
         `Reserved balance for withdrawal ${withdrawal.id} (${withdrawal.category})`,
-        toInt(withdrawal.createdAt),
+        now,
         uid
       ),
   ];
 
   try {
-    await db.batch(statements);
+    const results = await db.batch(statements);
+    if (Number(results?.[0]?.meta?.changes ?? 0) === 0) {
+      return {
+        ok: false,
+        error: '⏳ Withdrawal Cooldown or insufficient balance prevented this request.',
+      };
+    }
     const updatedUser = await getUser(env, uid);
     return { ok: true, withdrawal, user: updatedUser };
   } catch (err) {

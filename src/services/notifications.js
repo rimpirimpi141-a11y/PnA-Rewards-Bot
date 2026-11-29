@@ -102,12 +102,19 @@ export async function notifyReferrerCredited(env, referrerId, referredUser, amou
 export async function notifyUserWithdrawalApproved(env, withdrawal, voucher) {
   const cat = getCategoryMeta(withdrawal.category);
   const catLabel = cat ? `${cat.emoji} ${cat.name}` : escapeHtml(withdrawal.category);
+  const titleLine = voucher?.title
+    ? `🏷️ <b>Gift Code:</b> <b>${escapeHtml(voucher.title)}</b>\n`
+    : '';
+  const descLine = voucher?.description
+    ? `📝 <b>Details:</b> <i>${escapeHtml(voucher.description)}</i>\n`
+    : '';
 
   const text =
     `🎉 <b>WITHDRAWAL APPROVED & VOUCHER DELIVERED!</b>\n` +
     `${DIVIDER}\n` +
     `🆔 <b>Request ID:</b> <code>${escapeHtml(withdrawal.id)}</code>\n` +
     `🎟️ <b>Category:</b> ${catLabel}\n` +
+    `${titleLine}${descLine}` +
     `💵 <b>Voucher Value:</b> <b>${formatINR(voucher.valuePaise)}</b>\n\n` +
     `🔑 <b>YOUR REDEEM CODE:</b>\n` +
     `<code>${escapeHtml(voucher.code)}</code>\n\n` +

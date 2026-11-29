@@ -317,6 +317,8 @@ export async function handleAdminReferralReviewDecision(env, callbackQuery, revi
 
 /**
  * Paginated viewer of duplicate-device clusters (2+ Telegram accounts sharing a strict fingerprint)
+ * Shows masked device identifier, number of linked accounts, Telegram IDs, verification status,
+ * risk level, detection reason, last activity, and admin unblock/approve actions.
  */
 export async function handleAdminDeviceClustersList(env, adminId, chatId, page = 1, messageId = null) {
   if (!(await hasAdminPermission(adminId, 'manageDeviceVerify', env))) {
@@ -331,31 +333,66 @@ export async function handleAdminDeviceClustersList(env, adminId, chatId, page =
     `${DIVIDER}\n`;
 
   const SIGNAL_LABELS = {
-    install_token: '🔑 Install Token',
-    strict_fp: '🧬 Strict FP',
-    render_core: '🎨 Render Core',
-    tg_biometric_id: '🪪 Biometric ID',
+    install_token: '🔑 Install Token Match',
+    strict_fp: '🧬 Strict Device Fingerprint',
+    render_core: '🎨 Canvas/WebGL Render Core',
+    tg_biometric_id: '🪪 Telegram Biometric Device ID',
   };
 
+  const rows = [];
   if (!pageData.items.length) {
     text += `✅ <i>No duplicate device clusters detected across multiple accounts.</i>`;
   } else {
     for (let i = 0; i < pageData.items.length; i++) {
       const c = pageData.items[i];
-      const ids = c.userIds
-        .slice(0, 8)
-        .map((id) => `<code>${escapeHtml(id)}</code>`)
-        .join(', ');
-      const sigLabel = SIGNAL_LABELS[c.signalType] || '🧬 Device Signal';
-      const refTag = c.hasReferralLink ? '🔗 Referral Linked' : 'ℹ️ Non-Referral Cluster';
+      const userRecords = await Promise.all(
+        c.userIds.slice(0, 6).map((uid) => getUser(env, uid))
+      );
+      const accountBadges = c.userIds.slice(0, 6).map((uid, idx) => {
+        const u = userRecords[idx];
+        const st = u?.deviceVerificationStatus || 'unverified';
+        const badge =
+          st === 'verified'
+            ? '✅verified'
+            : st === 'grandfathered'
+            ? '🏛️grandfathered'
+            : st === 'rejected'
+            ? '🚨blocked'
+            : st === 'pending_review'
+            ? '⏳review'
+            : '🔓unverified';
+        return `<code>${escapeHtml(uid)}</code> (${badge})`;
+      });
+
+      const sigLabel = SIGNAL_LABELS[c.signalType] || '🧬 Device Signal Match';
+      const refTag = c.hasReferralLink ? '🔗 Referral Linked' : 'ℹ️ Multi-Account Attempt';
+      const riskLevel =
+        c.maxRiskScore >= 70 ? '🟥 HIGH RISK' : c.maxRiskScore >= 35 ? '🟧 MEDIUM RISK' : '🟨 LOW RISK';
+
       text +=
-        `${i + 1}. <b>${sigLabel}</b> <code>${escapeHtml(c.fingerprintHash.slice(0, 14))}…</code> — <b>${c.accountCount} accounts</b> (Max Risk: ${c.maxRiskScore}/100)\n` +
-        `   👥 IDs: ${ids}${c.userIds.length > 8 ? ` +${c.userIds.length - 8} more` : ''}\n` +
-        `   📌 ${refTag} | 🕒 Last seen: ${formatIST(c.lastSeenAt, env)}\n\n`;
+        `${i + 1}. <b>${sigLabel}</b> — <code>${escapeHtml(c.fingerprintHash.slice(0, 14))}…</code>\n` +
+        `   📊 <b>Linked Accounts:</b> <b>${c.accountCount}</b> | <b>Risk:</b> ${riskLevel} (${c.maxRiskScore}/100)\n` +
+        `   👥 <b>Accounts & Status:</b> ${accountBadges.join(', ')}${c.userIds.length > 6 ? ` +${c.userIds.length - 6} more` : ''}\n` +
+        `   🔎 <b>Reason:</b> ${refTag} | 🕒 <b>Last Activity:</b> ${formatIST(c.lastSeenAt, env)}\n\n`;
+
+      // Add quick unblock button for any rejected/pending_review account in this cluster
+      for (let idx = 0; idx < userRecords.length; idx++) {
+        const u = userRecords[idx];
+        if (
+          u &&
+          (u.deviceVerificationStatus === 'rejected' || u.deviceVerificationStatus === 'pending_review')
+        ) {
+          rows.push([
+            {
+              text: `🔓 Unblock & Verify Account ${u.id}`,
+              callback_data: `adm:dv:unblock:${u.id}`,
+            },
+          ]);
+        }
+      }
     }
   }
 
-  const rows = [];
   if (pageData.totalPages > 1) {
     rows.push(paginationRow('adm:dv:clusters', pageData.page, pageData.totalPages));
   }
@@ -368,3 +405,57 @@ export async function handleAdminDeviceClustersList(env, adminId, chatId, page =
     reply_markup: adminActionKeyboard(rows),
   });
 }
+
+/**
+ * Admin appeal/unblock action (`adm:dv:unblock:<userId>`) to restore a blocked device-conflict account
+ */
+export async function handleAdminDeviceUnblockUser(env, callbackQuery, targetUserId) {
+  const adminId = String(callbackQuery.from.id);
+  const chatId = callbackQuery.message?.chat?.id || adminId;
+  const msgId = callbackQuery.message?.message_id;
+
+  if (!(await hasAdminPermission(adminId, 'manageDeviceVerify', env))) {
+    await answerCallbackQuery(env, callbackQuery.id, '🚫 Permission denied.', true);
+    return;
+  }
+
+  const target = await getUser(env, targetUserId);
+  if (!target) {
+    await answerCallbackQuery(env, callbackQuery.id, 'User not found.', true);
+    return;
+  }
+
+  const { assertDB } = await import('../database.js');
+  const db = assertDB(env);
+  const now = Date.now();
+  await db
+    .prepare(
+      `UPDATE users
+       SET device_verification_status = 'verified',
+           device_verified_at = ?
+       WHERE telegram_id = ?`
+    )
+    .bind(now, String(targetUserId))
+    .run();
+
+  await logAdminActivity(
+    env,
+    adminId,
+    ACTIVITY_ACTIONS.REFERRAL_REVIEW_APPROVED,
+    `Unblocked & verified device-conflict account ${targetUserId}`
+  );
+
+  try {
+    const targetIsAdmin = await isAdmin(targetUserId, env);
+    await sendMessage(
+      env,
+      targetUserId,
+      `✅ <b>Device Security Alert Cleared!</b>\n${DIVIDER}\nAn administrator reviewed and approved your account access.\n🎉 Your <b>${BOT_BRAND}</b> dashboard is now unlocked!`,
+      { reply_markup: mainMenuKeyboard(targetIsAdmin) }
+    );
+  } catch {}
+
+  await answerCallbackQuery(env, callbackQuery.id, `✅ Unblocked user ${targetUserId}`, true);
+  await handleAdminDeviceClustersList(env, adminId, chatId, 1, msgId);
+}
+

@@ -6,8 +6,10 @@ import { DIVIDER, buildHeader } from '../animations.js';
 import {
   VOUCHER_CATEGORY_LIST,
   escapeHtml,
+  formatCountdown,
   formatINR,
   formatIST,
+  formatWithdrawalCooldownLabel,
   getCategoryMeta,
 } from '../config.js';
 import { getAllCategoryStockSummary, getSettings } from '../database.js';
@@ -32,11 +34,38 @@ export async function handleWithdrawMenu(env, tgUser, chatId, messageId = null) 
   ]);
 
   const minReqPaise = Math.max(settings.minWithdrawalPaise, settings.defaultVoucherValuePaise);
+  const cooldownMinutes =
+    settings.withdrawalCooldownMinutes !== undefined && settings.withdrawalCooldownMinutes !== null
+      ? Math.max(0, Number(settings.withdrawalCooldownMinutes))
+      : 1440;
+  const cooldownMs = cooldownMinutes * 60 * 1000;
+  const cooldownLabel = formatWithdrawalCooldownLabel(cooldownMinutes);
+
+  let cooldownInfoLine = '';
+  if (cooldownMs > 0 && access.user.lastApprovedWithdrawalAt) {
+    const lastApproved = Number(access.user.lastApprovedWithdrawalAt);
+    const elapsed = Date.now() - lastApproved;
+    if (elapsed < cooldownMs) {
+      const rem = cooldownMs - elapsed;
+      const nextEligibleIST = formatIST(lastApproved + cooldownMs, env);
+      cooldownInfoLine =
+        `⏳ <b>Cooldown Status:</b> Active (${formatCountdown(rem)} left)\n` +
+        `🕒 <b>Next Eligible Withdrawal:</b> <b>${nextEligibleIST}</b>\n`;
+    } else {
+      cooldownInfoLine = `✅ <b>Cooldown Status:</b> Ready to Withdraw\n`;
+    }
+  }
+
   const stockLines = VOUCHER_CATEGORY_LIST.map((cat) => {
     const info = stockSummary.categories[cat.key];
     const badge = info.inStock ? '🟢 IN STOCK' : '🔴 OUT OF STOCK';
     return `${cat.emoji} <b>${cat.name}:</b> ${badge} (<b>${info.availableCount}</b>)`;
   }).join('\n');
+
+  const ruleText =
+    cooldownMs > 0
+      ? `Manual admin approval • Max 1 withdrawal per ${cooldownLabel.toLowerCase()}`
+      : `Manual admin approval • No withdrawal cooldown`;
 
   const text =
     `${buildHeader('💸', 'WITHDRAW REWARDS')}\n` +
@@ -44,11 +73,13 @@ export async function handleWithdrawMenu(env, tgUser, chatId, messageId = null) 
     `⏳ <b>Pending Withdrawal:</b> <b>${formatINR(access.user.pendingWithdrawalPaise)}</b>\n` +
     `📌 <b>Minimum Withdrawal:</b> <b>${formatINR(minReqPaise)}</b>\n` +
     `🎟️ <b>Voucher Value:</b> <b>${formatINR(settings.defaultVoucherValuePaise)}</b>\n` +
+    `🕒 <b>Withdrawal Cooldown:</b> <b>${cooldownLabel}</b>\n` +
+    cooldownInfoLine +
     `${DIVIDER}\n` +
     `📦 <b>Live Voucher Stock:</b>\n` +
     `${stockLines}\n` +
     `${DIVIDER}\n` +
-    `⚠️ <i>Rules: Manual admin approval • Max 1 approved withdrawal per 24 hours</i>\n\n` +
+    `⚠️ <i>Rules: ${ruleText}</i>\n\n` +
     `👇 Select an available voucher category below:`;
 
   await editOrSend(env, chatId, messageId, text, {

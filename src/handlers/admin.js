@@ -7,11 +7,13 @@ import {
   ACTIVITY_ACTIONS,
   BOT_BRAND,
   DEFAULT_ADMIN_PERMISSIONS,
+  WITHDRAWAL_COOLDOWN_PRESETS,
   escapeHtml,
   formatINR,
   formatIST,
   formatUserName,
   formatUsernameTag,
+  formatWithdrawalCooldownLabel,
   getCategoryMeta,
   getOwnerId,
   inrToPaise,
@@ -52,6 +54,7 @@ import {
   logAdminRoleChangeEvent,
   logUserStatusChangeEvent,
 } from '../services/secretary.js';
+import { getAdminTransfersPage } from '../services/transfer-service.js';
 import {
   approveWithdrawalRequest,
   rejectWithdrawalRequest,
@@ -93,6 +96,7 @@ import {
 import { handleAdminStatistics } from './statistics.js';
 import {
   handleAdminDeviceClustersList,
+  handleAdminDeviceUnblockUser,
   handleAdminDeviceVerifyMenu,
   handleAdminReferralReviewDecision,
   handleAdminReferralReviewDetail,
@@ -108,8 +112,11 @@ import {
   handleAdminLowStockInput,
   handleAdminLowStockMenu,
   handleAdminLowStockPrompt,
+  handleAdminVoucherDescInput,
   handleAdminVoucherHistory,
+  handleAdminVoucherSkipMetaCallback,
   handleAdminVoucherStock,
+  handleAdminVoucherTitleInput,
 } from './voucher.js';
 
 /**
@@ -361,11 +368,13 @@ export async function handleAdminSettingsMenu(env, adminId, chatId, messageId = 
   }
 
   const s = await getSettings(env);
+  const cooldownLabel = formatWithdrawalCooldownLabel(s.withdrawalCooldownMinutes);
   const text =
     `${buildHeader('⚙️', 'BOT SETTINGS')}\n` +
     `👥 <b>Referral Reward:</b> <b>${formatINR(s.referralRewardPaise)}</b>\n` +
     `🎁 <b>Daily Bonus Amount:</b> <b>${formatINR(s.dailyBonusPaise)}</b>\n` +
     `💸 <b>Minimum Withdrawal:</b> <b>${formatINR(s.minWithdrawalPaise)}</b>\n` +
+    `🕒 <b>Withdrawal Cooldown:</b> <b>${escapeHtml(cooldownLabel)}</b>\n` +
     `🎟️ <b>Default Voucher Value:</b> <b>${formatINR(s.defaultVoucherValuePaise)}</b>\n` +
     `🎧 <b>Support Handle:</b> ${escapeHtml(s.supportUsername)}\n` +
     `📢 <b>Update Channel:</b> ${escapeHtml(s.updateChannelUrl)}\n` +
@@ -379,13 +388,127 @@ export async function handleAdminSettingsMenu(env, adminId, chatId, messageId = 
     ],
     [
       { text: '💸 Min Withdrawal', callback_data: 'adm:set:min_wd' },
+      { text: '🕒 Withdrawal Cooldown', callback_data: 'adm:set:wd_cooldown' },
+    ],
+    [
       { text: '🎟️ Voucher Value', callback_data: 'adm:set:voucher_val' },
+      { text: '🔁 User Transfers', callback_data: 'adm:transfers:1' },
     ],
     [
       { text: '🎧 Support Handle', callback_data: 'adm:set:support' },
       { text: '📢 Update Channel', callback_data: 'adm:set:channel' },
     ],
   ];
+
+  await editOrSend(env, chatId, messageId, text, {
+    reply_markup: adminActionKeyboard(rows),
+  });
+}
+
+export async function handleAdminWithdrawalCooldownMenu(env, adminId, chatId, messageId = null) {
+  if (!(await hasAdminPermission(adminId, 'manageSettings', env))) {
+    await sendMessage(env, chatId, '🚫 Permission denied.');
+    return;
+  }
+
+  const s = await getSettings(env);
+  const currentMins = Number(s.withdrawalCooldownMinutes ?? 1440);
+  const currentLabel = formatWithdrawalCooldownLabel(currentMins);
+
+  const text =
+    `${buildHeader('🕒', 'WITHDRAWAL COOLDOWN SETTINGS')}\n` +
+    `📌 <b>Current Cooldown:</b> <b>${escapeHtml(currentLabel)}</b>\n` +
+    `${DIVIDER}\n` +
+    `Configure how long a user must wait between approved withdrawals (or pending requests):\n` +
+    `• Enforced atomically on the server using database timestamps.\n` +
+    `• Next eligible withdrawal time is displayed to users in <b>Asia/Kolkata (IST)</b>.\n` +
+    `• Minimum withdrawal amount (<b>${formatINR(s.minWithdrawalPaise)}</b>) and existing withdrawal records remain untouched.\n\n` +
+    `👇 Select a cooldown duration below:`;
+
+  const presetRows = [];
+  for (let i = 0; i < WITHDRAWAL_COOLDOWN_PRESETS.length; i += 2) {
+    const row = [];
+    for (let j = i; j < Math.min(i + 2, WITHDRAWAL_COOLDOWN_PRESETS.length); j++) {
+      const p = WITHDRAWAL_COOLDOWN_PRESETS[j];
+      const isCurrent = p.minutes === currentMins;
+      row.push({
+        text: `${isCurrent ? '✅ ' : ''}${p.label}`,
+        callback_data: `adm:set_cd:${p.minutes}`,
+      });
+    }
+    presetRows.push(row);
+  }
+  presetRows.push([{ text: '⬅️ Back to Settings', callback_data: 'adm:settings' }]);
+
+  await editOrSend(env, chatId, messageId, text, {
+    reply_markup: adminActionKeyboard(presetRows),
+  });
+}
+
+export async function handleAdminWithdrawalCooldownSelect(env, callbackQuery, minutes) {
+  const adminId = String(callbackQuery.from.id);
+  const chatId = callbackQuery.message?.chat?.id || adminId;
+  const msgId = callbackQuery.message?.message_id;
+
+  if (!(await hasAdminPermission(adminId, 'manageSettings', env))) {
+    await answerCallbackQuery(env, callbackQuery.id, '🚫 Permission denied.', true);
+    return;
+  }
+
+  const validPreset = WITHDRAWAL_COOLDOWN_PRESETS.find((p) => p.minutes === Number(minutes));
+  if (!validPreset) {
+    await answerCallbackQuery(env, callbackQuery.id, 'Invalid cooldown option.', true);
+    return;
+  }
+
+  await updateSettings(env, { withdrawalCooldownMinutes: validPreset.minutes });
+  await logAdminActivity(
+    env,
+    adminId,
+    ACTIVITY_ACTIONS.WITHDRAWAL_COOLDOWN_CHANGED,
+    `Withdrawal cooldown set to ${validPreset.label} (${validPreset.minutes}m)`
+  );
+
+  await answerCallbackQuery(
+    env,
+    callbackQuery.id,
+    `✅ Withdrawal cooldown updated to ${validPreset.label}`,
+    true
+  );
+  await handleAdminWithdrawalCooldownMenu(env, adminId, chatId, msgId);
+}
+
+export async function handleAdminTransfersList(env, adminId, chatId, page = 1, messageId = null) {
+  if (!(await hasAdminPermission(adminId, 'viewUsers', env))) {
+    await sendMessage(env, chatId, '🚫 Permission denied.');
+    return;
+  }
+
+  const data = await getAdminTransfersPage(env, page, 8);
+  let text =
+    `${buildHeader('🔁', 'USER-TO-USER BALANCE TRANSFERS')}\n` +
+    `📊 <b>Total Transfers:</b> <b>${data.total}</b> (Page ${data.page}/${data.totalPages})\n` +
+    `${DIVIDER}\n`;
+
+  if (!data.items.length) {
+    text += `<i>No user-to-user balance transfers recorded yet.</i>`;
+  } else {
+    for (const t of data.items) {
+      text +=
+        `🆔 <code>${escapeHtml(t.id)}</code> — <b>${formatINR(t.amountPaise)}</b> (Fee: ${formatINR(t.feePaise)})\n` +
+        `   👤 Sender: <code>${escapeHtml(t.senderId)}</code> ➡️ Receiver: <code>${escapeHtml(t.receiverId)}</code>\n` +
+        `   🕒 ${formatIST(t.createdAt, env)}\n\n`;
+    }
+  }
+
+  const rows = [];
+  if (data.totalPages > 1) {
+    rows.push(paginationRow('adm:transfers', data.page, data.totalPages));
+  }
+  rows.push([
+    { text: '🔄 Refresh', callback_data: `adm:transfers:${data.page}` },
+    { text: '⚙️ Back to Settings', callback_data: 'adm:settings' },
+  ]);
 
   await editOrSend(env, chatId, messageId, text, {
     reply_markup: adminActionKeyboard(rows),
@@ -845,6 +968,16 @@ export async function handleAdminCallback(env, callbackQuery, ctx) {
     return;
   }
 
+  if (data === 'adm:vadd_skip_meta') {
+    await handleAdminVoucherSkipMetaCallback(env, callbackQuery, true);
+    return;
+  }
+
+  if (data === 'adm:vadd_skip_desc') {
+    await handleAdminVoucherSkipMetaCallback(env, callbackQuery, false);
+    return;
+  }
+
   if (data === 'adm:stock') {
     await answerCallbackQuery(env, callbackQuery.id);
     await handleAdminVoucherStock(env, adminId, chatId, msgId);
@@ -965,6 +1098,25 @@ export async function handleAdminCallback(env, callbackQuery, ctx) {
   if (data === 'adm:settings') {
     await answerCallbackQuery(env, callbackQuery.id);
     await handleAdminSettingsMenu(env, adminId, chatId, msgId);
+    return;
+  }
+
+  if (data === 'adm:set:wd_cooldown') {
+    await answerCallbackQuery(env, callbackQuery.id);
+    await handleAdminWithdrawalCooldownMenu(env, adminId, chatId, msgId);
+    return;
+  }
+
+  if (data.startsWith('adm:set_cd:')) {
+    const mins = Number(data.slice('adm:set_cd:'.length));
+    await handleAdminWithdrawalCooldownSelect(env, callbackQuery, mins);
+    return;
+  }
+
+  if (data.startsWith('adm:transfers:')) {
+    const page = Number(data.split(':')[2] || 1);
+    await answerCallbackQuery(env, callbackQuery.id);
+    await handleAdminTransfersList(env, adminId, chatId, page, msgId);
     return;
   }
 
@@ -1117,6 +1269,12 @@ export async function handleAdminCallback(env, callbackQuery, ctx) {
     const page = Number(data.split(':')[3] || 1);
     await answerCallbackQuery(env, callbackQuery.id);
     await handleAdminDeviceClustersList(env, adminId, chatId, page, msgId);
+    return;
+  }
+
+  if (data.startsWith('adm:dv:unblock:')) {
+    const targetUserId = data.slice('adm:dv:unblock:'.length);
+    await handleAdminDeviceUnblockUser(env, callbackQuery, targetUserId);
     return;
   }
 
@@ -1278,6 +1436,14 @@ export async function handleAdminStateInput(env, message, state) {
   }
 
   switch (state.type) {
+    case 'admin_voucher_title':
+      await handleAdminVoucherTitleInput(env, message, state);
+      return true;
+
+    case 'admin_voucher_desc':
+      await handleAdminVoucherDescInput(env, message, state);
+      return true;
+
     case 'admin_bulk_vouchers':
       await handleAdminBulkVoucherInput(env, message, state);
       return true;

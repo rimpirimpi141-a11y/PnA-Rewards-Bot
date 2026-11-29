@@ -30,7 +30,10 @@ import { logVoucherBatchAddedEvent, logVoucherDisabledEvent } from './secretary.
  * - Prevents duplicates globally across all categories (UNIQUE normalized_code & code_hash)
  * - Resets low-stock alert flag automatically if stock rises above threshold
  */
-export async function bulkAddVouchers(env, { category, rawText, valuePaise, adminId }) {
+export async function bulkAddVouchers(
+  env,
+  { category, rawText, valuePaise, adminId, title = '', description = '' }
+) {
   const catMeta = getCategoryMeta(category);
   if (!catMeta) {
     return { ok: false, error: 'Invalid voucher category selected.' };
@@ -42,6 +45,9 @@ export async function bulkAddVouchers(env, { category, rawText, valuePaise, admi
       ? Math.round(Number(valuePaise))
       : settings.defaultVoucherValuePaise;
 
+  const batchTitle = String(title || '').trim();
+  const batchDescription = String(description || '').trim();
+
   const lines = String(rawText || '').split(/\r?\n/);
   const seenInBatch = new Set();
   const candidates = [];
@@ -50,7 +56,27 @@ export async function bulkAddVouchers(env, { category, rawText, valuePaise, admi
   const now = Date.now();
 
   for (const rawLine of lines) {
-    const cleaned = rawLine.trim();
+    const trimmedLine = rawLine.trim();
+    if (!trimmedLine) {
+      emptyCount++;
+      continue;
+    }
+
+    // Support optional inline pipe format: CODE | Gift Code Name | Optional Description
+    let cleaned = trimmedLine;
+    let itemTitle = batchTitle;
+    let itemDescription = batchDescription;
+    if (trimmedLine.includes('|')) {
+      const parts = trimmedLine.split('|');
+      cleaned = (parts[0] || '').trim();
+      if (parts[1] !== undefined && parts[1].trim()) {
+        itemTitle = parts[1].trim();
+      }
+      if (parts[2] !== undefined && parts.slice(2).join('|').trim()) {
+        itemDescription = parts.slice(2).join('|').trim();
+      }
+    }
+
     if (!cleaned) {
       emptyCount++;
       continue;
@@ -76,6 +102,8 @@ export async function bulkAddVouchers(env, { category, rawText, valuePaise, admi
       codeHash,
       category,
       valuePaise: effectiveValuePaise,
+      title: itemTitle,
+      description: itemDescription,
       addedAt: now,
       addedBy: String(adminId),
     });
@@ -94,11 +122,12 @@ export async function bulkAddVouchers(env, { category, rawText, valuePaise, admi
       });
     }
 
+    const metaNote = batchTitle ? ` [${batchTitle}]` : '';
     await logAdminActivity(
       env,
       adminId,
       ACTIVITY_ACTIONS.VOUCHER_ADDED,
-      `Added ${insertRes.addedCount} ${catMeta.shortName} voucher(s) (Duplicates skipped: ${totalDuplicates}). Stock now: ${currentStock}`
+      `Added ${insertRes.addedCount} ${catMeta.shortName} voucher(s)${metaNote} (Duplicates skipped: ${totalDuplicates}). Stock now: ${currentStock}`
     );
 
     await logVoucherBatchAddedEvent(env, {
@@ -120,6 +149,8 @@ export async function bulkAddVouchers(env, { category, rawText, valuePaise, admi
     emptyCount,
     currentStock,
     valuePaise: effectiveValuePaise,
+    title: batchTitle,
+    description: batchDescription,
   };
 }
 

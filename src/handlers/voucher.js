@@ -59,7 +59,7 @@ export async function handleAdminAddVoucherMenu(env, adminId, chatId, messageId 
 }
 
 /**
- * ➕ Add Voucher — Step 2: Prompt admin for multiline voucher codes
+ * ➕ Add Voucher — Step 2: Prompt admin for Gift Code Name/Title (or skip directly to codes)
  */
 export async function handleAdminAddVoucherCategory(env, callbackQuery, categoryKey) {
   const adminId = callbackQuery.from.id;
@@ -77,26 +77,142 @@ export async function handleAdminAddVoucherCategory(env, callbackQuery, category
 
   const settings = await getSettings(env);
   await setUserState(env, adminId, {
-    type: 'admin_bulk_vouchers',
+    type: 'admin_voucher_title',
     category: categoryKey,
     valuePaise: settings.defaultVoucherValuePaise,
+    title: '',
+    description: '',
   });
 
   await answerCallbackQuery(env, callbackQuery.id, `Selected ${cat.shortName}`);
   await sendMessage(
     env,
     chatId,
-    `${buildHeader('📥', `UPLOAD ${cat.shortName.toUpperCase()} VOUCHERS`)}\n` +
+    `${buildHeader('🏷️', `GIFT CODE NAME — ${cat.shortName.toUpperCase()}`)}\n` +
       `🎟️ <b>Category:</b> ${cat.emoji} ${escapeHtml(cat.name)}\n` +
       `💵 <b>Value per Voucher:</b> <b>${formatINR(settings.defaultVoucherValuePaise)}</b>\n` +
       `${DIVIDER}\n` +
+      `Enter a <b>Gift Code Name / Title</b> for this batch so users and admins know what this code is for:\n` +
+      `• <i>Examples:</i> <code>Diwali Special</code>, <code>Google Play ₹10</code>, <code>Special Event Code</code>\n\n` +
+      `👇 Type the title below, or tap <b>⏭️ Skip Title & Description</b> to paste codes directly:`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '⏭️ Skip Title & Description', callback_data: 'adm:vadd_skip_meta' }],
+        ],
+      },
+    }
+  );
+}
+
+/**
+ * Send the multiline code paste prompt once title/description are set (or skipped)
+ */
+export async function promptAdminBulkVoucherCodes(env, chatId, state) {
+  const cat = getCategoryMeta(state.category);
+  const titleLine = state.title
+    ? `🏷️ <b>Gift Code Name:</b> <b>${escapeHtml(state.title)}</b>\n`
+    : '';
+  const descLine = state.description
+    ? `📝 <b>Description:</b> <i>${escapeHtml(state.description)}</i>\n`
+    : '';
+
+  await sendMessage(
+    env,
+    chatId,
+    `${buildHeader('📥', `UPLOAD ${cat.shortName.toUpperCase()} VOUCHERS`)}\n` +
+      `🎟️ <b>Category:</b> ${cat.emoji} ${escapeHtml(cat.name)}\n` +
+      `💵 <b>Value per Voucher:</b> <b>${formatINR(state.valuePaise)}</b>\n` +
+      `${titleLine}${descLine}` +
+      `${DIVIDER}\n` +
       `Paste your voucher codes in <b>one message</b>, one code per line:\n\n` +
-      `<code>CODE123456\nCODE987654\nCODE456789\nCODE111222</code>\n\n` +
+      `<code>CODE123456\nCODE987654\nCODE456789</code>\n\n` +
+      `💡 <i>Tip: You can also use inline format <code>CODE | Name | Description</code> per line.</i>\n` +
       `✅ Whitespace & blank lines are cleaned automatically\n` +
       `🛡️ Global duplicate codes are rejected automatically\n\n` +
       `Tap <b>❌ Cancel</b> to abort.`,
     { reply_markup: cancelInputKeyboard(true) }
   );
+}
+
+export async function handleAdminVoucherTitleInput(env, message, state) {
+  const adminId = message.from.id;
+  const chatId = message.chat.id;
+  if (!(await hasAdminPermission(adminId, 'manageVouchers', env))) {
+    await clearUserState(env, adminId);
+    return;
+  }
+
+  const title = String(message.text || '').trim().slice(0, 80);
+  if (!title) {
+    await sendMessage(env, chatId, '⚠️ Please enter a gift code name/title, or tap Skip.');
+    return;
+  }
+
+  const nextState = {
+    ...state,
+    type: 'admin_voucher_desc',
+    title,
+  };
+  await setUserState(env, adminId, nextState);
+
+  await sendMessage(
+    env,
+    chatId,
+    `${buildHeader('📝', 'OPTIONAL GIFT CODE DESCRIPTION')}\n` +
+      `🏷️ <b>Gift Code Name:</b> <b>${escapeHtml(title)}</b>\n` +
+      `${DIVIDER}\n` +
+      `Enter an optional short description (e.g. <code>Festival reward code.</code>) or tap <b>⏭️ Skip Description</b>:`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '⏭️ Skip Description', callback_data: 'adm:vadd_skip_desc' }],
+        ],
+      },
+    }
+  );
+}
+
+export async function handleAdminVoucherDescInput(env, message, state) {
+  const adminId = message.from.id;
+  const chatId = message.chat.id;
+  if (!(await hasAdminPermission(adminId, 'manageVouchers', env))) {
+    await clearUserState(env, adminId);
+    return;
+  }
+
+  const description = String(message.text || '').trim().slice(0, 160);
+  const nextState = {
+    ...state,
+    type: 'admin_bulk_vouchers',
+    description,
+  };
+  await setUserState(env, adminId, nextState);
+  await promptAdminBulkVoucherCodes(env, chatId, nextState);
+}
+
+export async function handleAdminVoucherSkipMetaCallback(env, callbackQuery, skipAll = true) {
+  const adminId = callbackQuery.from.id;
+  const chatId = callbackQuery.message?.chat?.id || adminId;
+  if (!(await hasAdminPermission(adminId, 'manageVouchers', env))) {
+    await answerCallbackQuery(env, callbackQuery.id, '🚫 Permission denied.', true);
+    return;
+  }
+
+  const settings = await getSettings(env);
+  const currentState = (await import('../database.js').then((m) => m.getUserState(env, adminId))) || {};
+  const category = currentState.category || 'other';
+  const nextState = {
+    type: 'admin_bulk_vouchers',
+    category,
+    valuePaise: currentState.valuePaise || settings.defaultVoucherValuePaise,
+    title: skipAll ? '' : currentState.title || '',
+    description: '',
+  };
+
+  await setUserState(env, adminId, nextState);
+  await answerCallbackQuery(env, callbackQuery.id, 'Ready to paste voucher codes.');
+  await promptAdminBulkVoucherCodes(env, chatId, nextState);
 }
 
 /**
@@ -120,6 +236,8 @@ export async function handleAdminBulkVoucherInput(env, message, state) {
     category: state.category,
     rawText,
     valuePaise: state.valuePaise,
+    title: state.title || '',
+    description: state.description || '',
     adminId,
   });
 
@@ -134,11 +252,18 @@ export async function handleAdminBulkVoucherInput(env, message, state) {
 
   const cat = getCategoryMeta(result.category);
   const stockBadge = result.currentStock > 0 ? '🟢 IN STOCK' : '🔴 OUT OF STOCK';
+  const titleLine = result.title
+    ? `🏷️ <b>Gift Code Name:</b> <b>${escapeHtml(result.title)}</b>\n`
+    : '';
+  const descLine = result.description
+    ? `📝 <b>Description:</b> <i>${escapeHtml(result.description)}</i>\n`
+    : '';
 
   const text =
     `${buildHeader('✅', 'BULK VOUCHER UPLOAD COMPLETE')}\n` +
     `🎟️ <b>Category:</b> ${cat.emoji} ${escapeHtml(cat.name)}\n` +
     `💵 <b>Voucher Value:</b> <b>${formatINR(result.valuePaise)}</b>\n` +
+    `${titleLine}${descLine}` +
     `${DIVIDER}\n` +
     `✅ <b>Successfully Added:</b> <b>${result.addedCount}</b>\n` +
     `♻️ <b>Duplicates Rejected:</b> <b>${result.duplicateCount}</b>\n` +
@@ -238,7 +363,9 @@ export async function handleAdminDisableVoucherList(env, callbackQuery, category
         v.code.length > 6
           ? `${v.code.slice(0, 3)}***${v.code.slice(-3)}`
           : v.code;
-      text += `• <code>${escapeHtml(v.id)}</code> — <code>${escapeHtml(masked)}</code> (${formatINR(v.valuePaise)})\n`;
+      const metaTag = v.title ? ` — 🏷️ <b>${escapeHtml(v.title)}</b>` : '';
+      const descTag = v.description ? `\n  📝 <i>${escapeHtml(v.description)}</i>` : '';
+      text += `• <code>${escapeHtml(v.id)}</code> — <code>${escapeHtml(masked)}</code> (${formatINR(v.valuePaise)})${metaTag}${descTag}\n`;
       rows.push([
         {
           text: `🚫 Disable ${v.id} (${masked})`,
@@ -292,8 +419,11 @@ export async function handleAdminVoucherHistory(env, adminId, chatId, page = 1, 
     for (const item of data.items) {
       const cat = getCategoryMeta(item.category);
       const catLabel = cat ? `${cat.emoji} ${cat.shortName}` : escapeHtml(item.category);
+      const titleLine = item.title ? `🏷️ <b>Name:</b> <b>${escapeHtml(item.title)}</b>\n` : '';
+      const descLine = item.description ? `📝 <b>Info:</b> <i>${escapeHtml(item.description)}</i>\n` : '';
       text +=
         `🎟️ <b>${catLabel}</b> — <b>${formatINR(item.valuePaise)}</b>\n` +
+        `${titleLine}${descLine}` +
         `🔑 Code: <code>${escapeHtml(item.code)}</code>\n` +
         `👤 User: ${escapeHtml(item.userName || 'User')} (${escapeHtml(formatUsernameTag(item.username))}) [<code>${escapeHtml(item.userId)}</code>]\n` +
         `🆔 Req: <code>${escapeHtml(item.withdrawalRequestId)}</code> • Approved by: <code>${escapeHtml(item.approvedBy)}</code>\n` +

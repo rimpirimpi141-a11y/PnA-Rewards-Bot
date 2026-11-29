@@ -4,10 +4,11 @@
 
 import {
   ACTIVITY_ACTIONS,
-  DAY_MS,
   formatCountdown,
   formatINR,
+  formatIST,
   formatUserName,
+  formatWithdrawalCooldownLabel,
   generateId,
   getCategoryMeta,
 } from '../config.js';
@@ -52,7 +53,12 @@ export async function validateWithdrawalEligibility(env, user, categoryKey = nul
   }
 
   const settings = await getSettings(env);
-  const minWithdrawalPaise = Math.max(100, Number(settings.minWithdrawalPaise || 1000));
+  const minWithdrawalPaise =
+    user.customMinWithdrawalPaise !== null &&
+    user.customMinWithdrawalPaise !== undefined &&
+    Number(user.customMinWithdrawalPaise) > 0
+      ? Math.max(100, Number(user.customMinWithdrawalPaise))
+      : Math.max(100, Number(settings.minWithdrawalPaise || 1000));
   const voucherValuePaise = Math.max(100, Number(settings.defaultVoucherValuePaise || 1000));
   const requiredPaise = Math.max(minWithdrawalPaise, voucherValuePaise);
 
@@ -71,17 +77,34 @@ export async function validateWithdrawalEligibility(env, user, categoryKey = nul
     await saveUser(env, user);
   }
 
-  // Enforce maximum ONE approved withdrawal in 24 hours
-  if (user.lastApprovedWithdrawalAt) {
-    const elapsed = Date.now() - Number(user.lastApprovedWithdrawalAt);
-    if (elapsed < DAY_MS) {
-      const remaining = DAY_MS - elapsed;
+  // Enforce admin-configured withdrawal cooldown (30m, 1h, 3h, 6h, 12h, 24h, or 0 = disabled)
+  const cooldownMinutes =
+    settings.withdrawalCooldownMinutes !== undefined && settings.withdrawalCooldownMinutes !== null
+      ? Math.max(0, Number(settings.withdrawalCooldownMinutes))
+      : 1440;
+  const cooldownMs = cooldownMinutes * 60 * 1000;
+
+  if (cooldownMs > 0 && user.lastApprovedWithdrawalAt) {
+    const lastApproved = Number(user.lastApprovedWithdrawalAt);
+    const now = Date.now();
+    const elapsed = now - lastApproved;
+    if (elapsed < cooldownMs) {
+      const remaining = cooldownMs - elapsed;
+      const nextEligibleAt = lastApproved + cooldownMs;
+      const nextEligibleIST = formatIST(nextEligibleAt, env);
+      const cooldownLabel = formatWithdrawalCooldownLabel(cooldownMinutes);
       return {
         ok: false,
+        cooldownActive: true,
+        cooldownMinutes,
+        nextEligibleAt,
+        nextEligibleIST,
+        remainingMs: remaining,
         error:
-          `⏳ <b>24-Hour Withdrawal Limit</b>\n\n` +
-          `You can receive a maximum of <b>1 approved withdrawal per 24 hours</b>.\n` +
-          `🕒 Next eligible withdrawal in: <b>${formatCountdown(remaining)}</b>`,
+          `⏳ <b>Withdrawal Cooldown Active (${cooldownLabel})</b>\n\n` +
+          `You can receive a maximum of <b>1 approved withdrawal per ${cooldownLabel.toLowerCase()}</b>.\n` +
+          `⏳ Remaining wait: <b>${formatCountdown(remaining)}</b>\n` +
+          `🕒 Next eligible withdrawal time: <b>${nextEligibleIST}</b>`,
       };
     }
   }
@@ -118,17 +141,18 @@ export async function validateWithdrawalEligibility(env, user, categoryKey = nul
     amountPaise: voucherValuePaise,
     minWithdrawalPaise,
     voucherValuePaise,
+    cooldownMinutes,
   };
 }
 
 /**
  * Create a new manual-approval pending withdrawal request and atomically reserve user balance.
  * Protected by D1 CHECK(balance_paise >= 0), partial UNIQUE index on pending withdrawals,
- * and immutable ledger entry in a single atomic batch.
+ * server-side cooldown enforcement, and immutable ledger entry in a single atomic batch.
  * Never delivers a voucher here!
  */
 export async function createWithdrawalRequest(env, userId, categoryKey) {
-  const uid = String(userId);
+  const uid = String(typeof userId === 'object' && userId !== null ? userId.id : userId);
   const user = await getUser(env, uid);
   const check = await validateWithdrawalEligibility(env, user, categoryKey);
   if (!check.ok) {
@@ -139,6 +163,7 @@ export async function createWithdrawalRequest(env, userId, categoryKey) {
   const amountPaise = check.amountPaise;
   const balanceSnapshotPaise = Number(user.balancePaise || 0);
   const now = Date.now();
+  const cooldownMs = Math.max(0, Number(check.cooldownMinutes || 0)) * 60 * 1000;
 
   const withdrawal = {
     id: requestId,
@@ -155,6 +180,7 @@ export async function createWithdrawalRequest(env, userId, categoryKey) {
     voucherId: null,
     voucherCode: null,
     userBalanceSnapshotPaise: balanceSnapshotPaise,
+    cooldownMs,
   };
 
   const txResult = await executeCreateWithdrawalTransaction(env, withdrawal);
@@ -181,13 +207,13 @@ export async function createWithdrawalRequest(env, userId, categoryKey) {
 
 /**
  * Admin approval workflow (atomic D1 transactions):
- * 1. Verify pending withdrawal & 24-hour approved withdrawal rule
+ * 1. Verify pending withdrawal & admin-configured approved withdrawal cooldown rule
  * 2. Atomically reserve one unused voucher via SQL UPDATE ... RETURNING
  * 3. Execute ONE atomic D1 batch:
  *    - Mark withdrawal approved (trigger aborts if already processed)
  *    - Mark voucher delivered
  *    - Insert permanent voucher_history (UNIQUE voucher_id & withdrawal_request_id)
- *    - Finalize user balances & 24h cooldown
+ *    - Finalize user balances & cooldown timestamp
  *    - Write financial ledger entry
  * 4. On any interruption before commit, release reserved voucher cleanly
  * 5. Log admin activity, DM voucher privately, and check Low Stock Alert
@@ -207,17 +233,33 @@ export async function approveWithdrawalRequest(env, requestId, adminId) {
       };
     }
 
-    const user = await getUser(env, withdrawal.userId);
+    const [user, settings] = await Promise.all([
+      getUser(env, withdrawal.userId),
+      getSettings(env),
+    ]);
     if (!user) {
       return { ok: false, error: 'Associated user account no longer exists.' };
     }
 
-    // Enforce max 1 approved withdrawal in 24h
-    if (user.lastApprovedWithdrawalAt && Date.now() - Number(user.lastApprovedWithdrawalAt) < DAY_MS) {
-      const rem = DAY_MS - (Date.now() - Number(user.lastApprovedWithdrawalAt));
+    const cooldownMinutes =
+      settings.withdrawalCooldownMinutes !== undefined && settings.withdrawalCooldownMinutes !== null
+        ? Math.max(0, Number(settings.withdrawalCooldownMinutes))
+        : 1440;
+    const cooldownMs = cooldownMinutes * 60 * 1000;
+
+    // Enforce admin-configured withdrawal cooldown at approval time too
+    if (
+      cooldownMs > 0 &&
+      user.lastApprovedWithdrawalAt &&
+      Date.now() - Number(user.lastApprovedWithdrawalAt) < cooldownMs
+    ) {
+      const lastApproved = Number(user.lastApprovedWithdrawalAt);
+      const rem = cooldownMs - (Date.now() - lastApproved);
+      const nextEligibleIST = formatIST(lastApproved + cooldownMs, env);
+      const cooldownLabel = formatWithdrawalCooldownLabel(cooldownMinutes);
       return {
         ok: false,
-        error: `User already received an approved withdrawal within the last 24h (remaining: ${formatCountdown(rem)}). Reject or wait before approving.`,
+        error: `Withdrawal Cooldown (${cooldownLabel}): User already received an approved withdrawal within the cooldown window (remaining: ${formatCountdown(rem)}, next eligible at ${nextEligibleIST}). Reject or wait before approving.`,
       };
     }
 

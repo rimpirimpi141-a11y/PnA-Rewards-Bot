@@ -37,10 +37,13 @@ export function mainMenuKeyboard(isAdminUser = false) {
       { text: MENU_BUTTONS.DAILY_BONUS, style: SUCCESS },
     ],
     [
+      { text: MENU_BUTTONS.TRANSFER, style: PRIMARY },
       { text: MENU_BUTTONS.PROFILE, style: PRIMARY },
-      { text: MENU_BUTTONS.UPDATE_CHANNEL, style: SUCCESS },
     ],
-    [{ text: MENU_BUTTONS.SUPPORT, style: PRIMARY }],
+    [
+      { text: MENU_BUTTONS.UPDATE_CHANNEL, style: SUCCESS },
+      { text: MENU_BUTTONS.SUPPORT, style: PRIMARY },
+    ],
   ];
 
   if (isAdminUser) {
@@ -183,6 +186,7 @@ export function deviceVerificationKeyboard(miniAppUrl, status = 'unverified') {
 export function balanceInlineKeyboard() {
   return {
     inline_keyboard: [
+      [{ text: '🔁 Transfer Balance', callback_data: 'usr:transfer' }],
       [{ text: '📜 Transaction History', callback_data: 'usr:ledger' }],
       [{ text: '🎟️ My Vouchers & Withdrawals', callback_data: 'usr:history' }],
     ],

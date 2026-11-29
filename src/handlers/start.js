@@ -42,7 +42,7 @@ import { answerCallbackQuery, editMessageText, sendMessage } from '../telegram.j
  * Admins and pre-existing grandfathered/verified users pass seamlessly.
  */
 export function isUserDeviceVerified(user, env, isAdminUser = false) {
-  if (isAdminUser) return true;
+  if (isAdminUser === true) return true;
   if (!isDeviceVerificationEnabled(env)) return true;
   if (!user) return false;
   const status = user.deviceVerificationStatus || DEVICE_VERIFICATION_STATUS.UNVERIFIED;
@@ -71,10 +71,14 @@ export async function sendDeviceVerificationPrompt(env, chatId, user, messageId 
       `• Otherwise, once an admin approves your review, tap <b>✅ Check Verification Status</b>.`;
   } else if (status === DEVICE_VERIFICATION_STATUS.REJECTED) {
     text =
-      `${buildHeader('🛡️', 'DEVICE VERIFICATION REQUIRED')}\n` +
-      `Automatic device verification could not be completed for this account.\n` +
-      `${review?.id ? `🆔 <b>Review ID:</b> <code>${escapeHtml(review.id)}</code>\n` : ''}\n` +
-      `Please contact Support with your Telegram ID (<code>${escapeHtml(user?.id || '')}</code>) if you believe this is a mistake.`;
+      `${buildHeader('🚨', 'DEVICE SECURITY ALERT')}\n` +
+      `🟥 <b>Multiple accounts detected on this device.</b>\n` +
+      `Only one account per device is permitted on <b>${BOT_BRAND}</b>.\n\n` +
+      `Please log in with your original account or contact Support if you believe this is an error.\n` +
+      `${DIVIDER}\n` +
+      `🆔 <b>Your Telegram ID:</b> <code>${escapeHtml(user?.id || '')}</code>\n` +
+      `${review?.id ? `🧾 <b>Security Reference ID:</b> <code>${escapeHtml(review.id)}</code>\n` : ''}` +
+      `🔒 <i>Protected actions (referrals, daily bonus, withdrawals, and transfers) are locked on this secondary account.</i>`;
   } else {
     text =
       `${buildHeader('🛡️', 'ONE LAST STEP — VERIFY DEVICE')}\n` +

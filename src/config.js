@@ -85,6 +85,7 @@ export const DEFAULT_SETTINGS = {
   currentVerificationGeneration: 2,
   withdrawalCooldownMinutes: 1440, // 24 hours default
   balanceTransfersEnabled: true,
+  transferFeePercent: 0,
   referralAlertsEnabled: true,
   referralAlertThreshold: 10,
   referralAlertEarningsPaise: 3000,
@@ -102,6 +103,28 @@ export const DEFAULT_SETTINGS = {
   updatedAt: null,
 };
 
+export const WITHDRAWAL_COOLDOWN_PRESETS = [
+  { minutes: 30, label: '30 Minutes' },
+  { minutes: 60, label: '1 Hour' },
+  { minutes: 180, label: '3 Hours' },
+  { minutes: 360, label: '6 Hours' },
+  { minutes: 720, label: '12 Hours' },
+  { minutes: 1440, label: '24 Hours' },
+  { minutes: 0, label: 'Disable Cooldown' },
+];
+
+export function formatWithdrawalCooldownLabel(minutes) {
+  const m = Number(minutes);
+  if (!Number.isFinite(m) || m <= 0) return 'Disabled (No Cooldown)';
+  const found = WITHDRAWAL_COOLDOWN_PRESETS.find((p) => p.minutes === m);
+  if (found) return found.label;
+  if (m % 60 === 0) {
+    const hrs = m / 60;
+    return `${hrs} Hour${hrs === 1 ? '' : 's'}`;
+  }
+  return `${m} Minute${m === 1 ? '' : 's'}`;
+}
+
 export const BUTTON_STYLES = {
   SUCCESS: 'success', // GREEN
   PRIMARY: 'primary', // BLUE
@@ -113,6 +136,7 @@ export const MENU_BUTTONS = {
   REFER: '👥 Refer & Earn',
   WITHDRAW: '💸 Withdraw',
   DAILY_BONUS: '🎁 Daily Bonus',
+  TRANSFER: '🔁 Transfer Balance',
   PROFILE: '👤 My Profile',
   UPDATE_CHANNEL: '📢 Update Channel',
   SUPPORT: '🎧 Support',
@@ -145,8 +169,10 @@ export const ACTIVITY_ACTIONS = {
   VOUCHER_DISABLED: 'VOUCHER_DISABLED',
   WITHDRAWAL_APPROVED: 'WITHDRAWAL_APPROVED',
   WITHDRAWAL_REJECTED: 'WITHDRAWAL_REJECTED',
+  WITHDRAWAL_COOLDOWN_CHANGED: 'WITHDRAWAL_COOLDOWN_CHANGED',
   BALANCE_ADDED: 'BALANCE_ADDED',
   BALANCE_DEDUCTED: 'BALANCE_DEDUCTED',
+  BALANCE_TRANSFERRED: 'BALANCE_TRANSFERRED',
   SECRETARY_CONFIG_CHANGED: 'SECRETARY_CONFIG_CHANGED',
   FORCE_CHANNEL_ADDED: 'FORCE_CHANNEL_ADDED',
   FORCE_CHANNEL_REMOVED: 'FORCE_CHANNEL_REMOVED',

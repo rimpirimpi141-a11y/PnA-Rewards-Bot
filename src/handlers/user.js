@@ -5,27 +5,40 @@
 import { DIVIDER, buildHeader } from '../animations.js';
 import {
   BOT_BRAND,
+  DEVICE_VERIFICATION_STATUS,
   escapeHtml,
   formatINR,
   formatIST,
   formatUserName,
   formatUsernameTag,
+  generateId,
   getCategoryMeta,
+  inrToPaise,
 } from '../config.js';
 import {
+  clearUserState,
   getSettings,
+  getUser,
+  getUserState,
   getUserVoucherHistory,
   getUserWithdrawals,
+  setUserState,
 } from '../database.js';
 import {
   balanceInlineKeyboard,
+  cancelInputKeyboard,
+  mainMenuKeyboard,
   profileInlineKeyboard,
   supportInlineKeyboard,
   updateChannelInlineKeyboard,
 } from '../keyboards.js';
 import { getBalanceSummary, getUserLedgerEntries } from '../services/balance.js';
-import { editOrSend, sendMessage } from '../telegram.js';
-import { ensureUserAccess } from './start.js';
+import {
+  executeUserBalanceTransfer,
+  getUserTransfers,
+} from '../services/transfer-service.js';
+import { answerCallbackQuery, editOrSend, sendMessage } from '../telegram.js';
+import { ensureUserAccess, sendMainMenu } from './start.js';
 
 /**
  * 💰 My Balance
@@ -46,7 +59,7 @@ export async function handleBalanceView(env, tgUser, chatId, messageId = null) {
     `✅ <b>Total Withdrawn:</b> ${formatINR(summary.totalWithdrawnPaise)}\n` +
     `⏳ <b>Pending Withdrawal:</b> ${formatINR(summary.pendingWithdrawalPaise)}\n` +
     `${DIVIDER}\n` +
-    `💡 <i>Currency: INR (₹) • Invite friends or claim daily bonus to grow your wallet!</i>`;
+    `💡 <i>Currency: INR (₹) • Invite friends, claim daily bonus, or transfer balance (₹3–₹20)!</i>`;
 
   await editOrSend(env, chatId, messageId, text, {
     reply_markup: balanceInlineKeyboard(),
@@ -101,8 +114,10 @@ export async function handleUserHistoryView(env, tgUser, chatId, messageId = nul
     for (const v of vouchers) {
       const cat = getCategoryMeta(v.category);
       const label = cat ? `${cat.emoji} ${cat.shortName}` : escapeHtml(v.category);
+      const titleTag = v.title ? ` — 🏷️ <b>${escapeHtml(v.title)}</b>` : '';
+      const descLine = v.description ? `\n  📝 <i>${escapeHtml(v.description)}</i>` : '';
       text +=
-        `• ${label} (${formatINR(v.valuePaise)})\n` +
+        `• ${label} (${formatINR(v.valuePaise)})${titleTag}${descLine}\n` +
         `  Code: <code>${escapeHtml(v.code)}</code>\n` +
         `  Date: <i>${formatIST(v.deliveredAt, env)}</i>\n`;
     }
@@ -149,7 +164,7 @@ const LEDGER_LABELS = {
 
 /**
  * 📜 User's Immutable Wallet Transaction History (`usr:ledger`)
- * Displays all balance movements including manual admin credits/deductions & reasons.
+ * Displays all balance movements including user-to-user transfers and admin credits/deductions.
  */
 export async function handleUserLedgerView(env, tgUser, chatId, messageId = null) {
   const access = await ensureUserAccess(env, tgUser, chatId);
@@ -165,7 +180,10 @@ export async function handleUserLedgerView(env, tgUser, chatId, messageId = null
     text += `<i>No wallet transactions recorded yet.</i>`;
   } else {
     for (const e of entries) {
-      const label = LEDGER_LABELS[e.entryType] || e.entryType;
+      let label = LEDGER_LABELS[e.entryType] || e.entryType;
+      if (e.referenceType === 'transfer') {
+        label = e.direction === 'debit' ? '💸 Balance Transfer Sent' : '💰 Balance Transfer Received';
+      }
       const sign =
         e.direction === 'credit' ? '+' : e.direction === 'debit' ? '-' : '• ';
       const descLine = e.description ? `\n  📝 <i>${escapeHtml(e.description)}</i>` : '';
@@ -180,12 +198,356 @@ export async function handleUserLedgerView(env, tgUser, chatId, messageId = null
     reply_markup: {
       inline_keyboard: [
         [
+          { text: '🔁 Transfer Balance', callback_data: 'usr:transfer' },
           { text: '💰 Back to Balance', callback_data: 'usr:balance' },
-          { text: '👤 My Profile', callback_data: 'usr:profile' },
         ],
+        [{ text: '👤 My Profile', callback_data: 'usr:profile' }],
       ],
     },
   });
+}
+
+// ============================================================================
+// 🔁 USER-TO-USER BALANCE TRANSFER WORKFLOW (₹3 – ₹20, 0% Fee)
+// ============================================================================
+
+export async function handleTransferStart(env, tgUser, chatId, messageId = null) {
+  const access = await ensureUserAccess(env, tgUser, chatId);
+  if (!access.allowed) return;
+
+  const user = access.user;
+  const recentTransfers = await getUserTransfers(env, user.id, 3);
+  let recentSection = '';
+  if (recentTransfers.length > 0) {
+    recentSection = `\n${DIVIDER}\n📜 <b>Recent Transfers:</b>\n`;
+    for (const t of recentTransfers) {
+      const isOut = t.senderId === String(user.id);
+      const dirBadge = isOut ? `➡️ Sent to <code>${escapeHtml(t.receiverId)}</code>` : `⬅️ From <code>${escapeHtml(t.senderId)}</code>`;
+      const sign = isOut ? '-' : '+';
+      recentSection += `• ${dirBadge}: <b>${sign}${formatINR(t.amountPaise)}</b> (<code>${escapeHtml(t.id)}</code>)\n`;
+    }
+  }
+
+  if (user.balancePaise < 300) {
+    const lowText =
+      `${buildHeader('🔁', 'TRANSFER BALANCE')}\n` +
+      `🏦 <b>Your Available Balance:</b> <b>${formatINR(user.balancePaise)}</b>\n` +
+      `💸 <b>Transfer Limits:</b> <b>₹3.00 – ₹20.00</b> per transaction\n` +
+      `🆓 <b>Transfer Fee:</b> <b>0% (₹0.00)</b>\n` +
+      `${DIVIDER}\n` +
+      `⚠️ You need at least <b>₹3.00</b> available balance to initiate a transfer.\n` +
+      `Earn more by inviting friends or claiming your daily bonus!` +
+      `${recentSection}`;
+
+    await editOrSend(env, chatId, messageId, lowText, {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: '👥 Refer & Earn', callback_data: 'usr:refer' },
+            { text: '🎁 Daily Bonus', callback_data: 'usr:bonus' },
+          ],
+          [{ text: '💰 Back to Balance', callback_data: 'usr:balance' }],
+        ],
+      },
+    });
+    return;
+  }
+
+  await setUserState(env, user.id, {
+    type: 'user_transfer_recipient',
+  });
+
+  const text =
+    `${buildHeader('🔁', 'TRANSFER BALANCE — STEP 1/3')}\n` +
+    `🏦 <b>Your Available Balance:</b> <b>${formatINR(user.balancePaise)}</b>\n` +
+    `💸 <b>Allowed Amount:</b> <b>₹3.00 to ₹20.00</b> per transfer\n` +
+    `🆓 <b>Transfer Fee:</b> <b>0% (₹0.00)</b>\n` +
+    `${recentSection}\n` +
+    `${DIVIDER}\n` +
+    `👇 Send the <b>Recipient's numeric Telegram User ID</b> (e.g. <code>8838351233</code>):\n` +
+    `<i>(Your friend can find their Telegram ID in 👤 My Profile)</i>`;
+
+  await sendMessage(env, chatId, text, {
+    reply_markup: cancelInputKeyboard(false),
+  });
+}
+
+export async function handleTransferRecipientInput(env, message) {
+  const tgUser = message.from;
+  const senderId = String(tgUser.id);
+  const chatId = message.chat.id;
+
+  const access = await ensureUserAccess(env, tgUser, chatId);
+  if (!access.allowed) {
+    await clearUserState(env, senderId);
+    return;
+  }
+
+  const rawId = String(message.text || '').trim();
+  if (!/^\d{5,20}$/.test(rawId)) {
+    await sendMessage(
+      env,
+      chatId,
+      '⚠️ Please enter a valid numeric <b>Telegram User ID</b> (digits only, e.g. <code>8838351233</code>), or tap ❌ Cancel.'
+    );
+    return;
+  }
+
+  if (rawId === senderId) {
+    await sendMessage(env, chatId, '🚫 You cannot transfer balance to your own account. Please enter another user\'s Telegram ID.');
+    return;
+  }
+
+  const recipient = await getUser(env, rawId);
+  if (!recipient) {
+    await sendMessage(
+      env,
+      chatId,
+      `❌ No registered <b>${BOT_BRAND}</b> user found with Telegram ID <code>${escapeHtml(rawId)}</code>.\nAsk your friend to start the bot first, then try again.`
+    );
+    return;
+  }
+
+  if (recipient.status === 'banned' || recipient.deviceVerificationStatus === DEVICE_VERIFICATION_STATUS.REJECTED) {
+    await sendMessage(
+      env,
+      chatId,
+      `🚫 Transfers cannot be sent to account <code>${escapeHtml(rawId)}</code> because it is restricted.`
+    );
+    return;
+  }
+
+  const recipientName = formatUserName(recipient);
+  await setUserState(env, senderId, {
+    type: 'user_transfer_amount',
+    recipientId: recipient.id,
+    recipientName,
+    recipientUsername: recipient.username || '',
+  });
+
+  const maxAllowedPaise = Math.min(2000, access.user.balancePaise);
+
+  await sendMessage(
+    env,
+    chatId,
+    `${buildHeader('💸', 'TRANSFER BALANCE — STEP 2/3')}\n` +
+      `👤 <b>Recipient:</b> <b>${escapeHtml(recipientName)}</b> (${escapeHtml(formatUsernameTag(recipient.username))})\n` +
+      `🆔 <b>Recipient ID:</b> <code>${escapeHtml(recipient.id)}</code>\n` +
+      `🏦 <b>Your Available Balance:</b> <b>${formatINR(access.user.balancePaise)}</b>\n` +
+      `📏 <b>Allowed Range:</b> <b>₹3.00 – ${formatINR(maxAllowedPaise)}</b> (Max ₹20.00)\n` +
+      `${DIVIDER}\n` +
+      `👇 Type the <b>amount in INR</b> to transfer (e.g. <code>3</code>, <code>5</code>, <code>10</code>, <code>20</code>) or tap a quick amount below:`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: '₹3', callback_data: 'trf:amt:300' },
+            { text: '₹5', callback_data: 'trf:amt:500' },
+            { text: '₹10', callback_data: 'trf:amt:1000' },
+          ],
+          [
+            { text: '₹15', callback_data: 'trf:amt:1500' },
+            { text: '₹20', callback_data: 'trf:amt:2000' },
+            { text: '❌ Cancel', callback_data: 'trf:cancel' },
+          ],
+        ],
+      },
+    }
+  );
+}
+
+async function promptTransferConfirmation(env, chatId, sender, state, amountPaise, messageId = null) {
+  if (!Number.isInteger(amountPaise) || amountPaise < 300 || amountPaise > 2000) {
+    await sendMessage(
+      env,
+      chatId,
+      '⚠️ Transfer amount must be between <b>₹3.00</b> and <b>₹20.00</b>. Please enter a valid amount:'
+    );
+    return;
+  }
+
+  if (sender.balancePaise < amountPaise) {
+    await sendMessage(
+      env,
+      chatId,
+      `⚠️ Insufficient balance! You have <b>${formatINR(sender.balancePaise)}</b> available, so you cannot transfer <b>${formatINR(amountPaise)}</b>.`
+    );
+    return;
+  }
+
+  const opId = generateId('TOP');
+  await setUserState(env, sender.id, {
+    ...state,
+    type: 'user_transfer_confirm',
+    amountPaise,
+    opId,
+  });
+
+  const balanceAfter = sender.balancePaise - amountPaise;
+  const text =
+    `${buildHeader('🛡️', 'CONFIRM BALANCE TRANSFER — STEP 3/3')}\n` +
+    `👤 <b>Recipient:</b> <b>${escapeHtml(state.recipientName)}</b> (${escapeHtml(formatUsernameTag(state.recipientUsername))})\n` +
+    `🆔 <b>Recipient ID:</b> <code>${escapeHtml(state.recipientId)}</code>\n` +
+    `${DIVIDER}\n` +
+    `💸 <b>Transfer Amount:</b> <b>${formatINR(amountPaise)}</b>\n` +
+    `🆓 <b>Transfer Fee (0%):</b> <b>₹0.00</b>\n` +
+    `🏦 <b>Your Balance Before:</b> ${formatINR(sender.balancePaise)}\n` +
+    `🏦 <b>Your Balance After:</b> <b>${formatINR(balanceAfter)}</b>\n` +
+    `${DIVIDER}\n` +
+    `⚠️ <i>Transfers are instant and irreversible. Please confirm the recipient ID above.</i>`;
+
+  await editOrSend(env, chatId, messageId, text, {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: `✅ Confirm & Send ${formatINR(amountPaise)}`, callback_data: `trf:confirm:${opId}` },
+        ],
+        [{ text: '❌ Cancel Transfer', callback_data: 'trf:cancel' }],
+      ],
+    },
+  });
+}
+
+export async function handleTransferAmountInput(env, message, state) {
+  const tgUser = message.from;
+  const senderId = String(tgUser.id);
+  const chatId = message.chat.id;
+
+  const access = await ensureUserAccess(env, tgUser, chatId);
+  if (!access.allowed) {
+    await clearUserState(env, senderId);
+    return;
+  }
+
+  const paise = inrToPaise(message.text || '');
+  if (paise === null) {
+    await sendMessage(env, chatId, '⚠️ Please enter a valid INR number between <b>3</b> and <b>20</b> (e.g. <code>5</code> or <code>10</code>).');
+    return;
+  }
+
+  await promptTransferConfirmation(env, chatId, access.user, state, paise, null);
+}
+
+export async function handleTransferAmountPresetCallback(env, callbackQuery, amountPaise) {
+  const tgUser = callbackQuery.from;
+  const senderId = String(tgUser.id);
+  const chatId = callbackQuery.message?.chat?.id || senderId;
+  const msgId = callbackQuery.message?.message_id;
+
+  const access = await ensureUserAccess(env, tgUser, chatId);
+  if (!access.allowed) {
+    await clearUserState(env, senderId);
+    return;
+  }
+
+  const state = await getUserState(env, senderId);
+  if (!state || (state.type !== 'user_transfer_amount' && state.type !== 'user_transfer_confirm')) {
+    await answerCallbackQuery(env, callbackQuery.id, 'Transfer session expired. Please start again.', true);
+    return;
+  }
+
+  await answerCallbackQuery(env, callbackQuery.id);
+  await promptTransferConfirmation(env, chatId, access.user, state, Number(amountPaise), msgId);
+}
+
+export async function handleTransferConfirmCallback(env, callbackQuery, opId) {
+  const tgUser = callbackQuery.from;
+  const senderId = String(tgUser.id);
+  const chatId = callbackQuery.message?.chat?.id || senderId;
+  const msgId = callbackQuery.message?.message_id;
+
+  const access = await ensureUserAccess(env, tgUser, chatId);
+  if (!access.allowed) {
+    await clearUserState(env, senderId);
+    return;
+  }
+
+  const state = await getUserState(env, senderId);
+  if (!state || state.type !== 'user_transfer_confirm' || state.opId !== opId) {
+    await answerCallbackQuery(env, callbackQuery.id, 'This transfer confirmation has expired or was already submitted.', true);
+    return;
+  }
+
+  // Clear state BEFORE executing to prevent rapid double-click race conditions
+  await clearUserState(env, senderId);
+  await answerCallbackQuery(env, callbackQuery.id, '⏳ Processing instant balance transfer...');
+
+  const res = await executeUserBalanceTransfer(env, {
+    senderId,
+    receiverId: state.recipientId,
+    amountPaise: state.amountPaise,
+    idempotencyKey: opId,
+  });
+
+  if (!res.ok) {
+    await editOrSend(
+      env,
+      chatId,
+      msgId,
+      `❌ <b>Transfer Failed</b>\n${DIVIDER}\n${escapeHtml(res.error)}`,
+      {
+        reply_markup: {
+          inline_keyboard: [[{ text: '💰 Back to My Balance', callback_data: 'usr:balance' }]],
+        },
+      }
+    );
+    return;
+  }
+
+  await editOrSend(
+    env,
+    chatId,
+    msgId,
+    `${buildHeader('✅', 'BALANCE TRANSFER COMPLETED')}\n` +
+      `🆔 <b>Transfer ID:</b> <code>${escapeHtml(res.transferId)}</code>\n` +
+      `👤 <b>Recipient:</b> <b>${escapeHtml(state.recipientName)}</b> [<code>${escapeHtml(state.recipientId)}</code>]\n` +
+      `💸 <b>Amount Sent:</b> <b>${formatINR(res.amountPaise)}</b>\n` +
+      `🆓 <b>Fee Charged:</b> <b>₹0.00 (0%)</b>\n` +
+      `🏦 <b>Your New Balance:</b> <b>${formatINR(res.sender.balancePaise)}</b>`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: '📜 Transaction History', callback_data: 'usr:ledger' },
+            { text: '💰 My Balance', callback_data: 'usr:balance' },
+          ],
+        ],
+      },
+    }
+  );
+
+  await sendMainMenu(
+    env,
+    chatId,
+    res.sender,
+    access.isAdminUser,
+    `🏠 <b>Main Menu — ${BOT_BRAND}</b>\n${DIVIDER}\n✅ Your transfer of <b>${formatINR(res.amountPaise)}</b> was delivered!`
+  );
+}
+
+export async function handleTransferCancelCallback(env, callbackQuery) {
+  const tgUser = callbackQuery.from;
+  const senderId = String(tgUser.id);
+  const chatId = callbackQuery.message?.chat?.id || senderId;
+  const msgId = callbackQuery.message?.message_id;
+
+  await clearUserState(env, senderId);
+  await answerCallbackQuery(env, callbackQuery.id, 'Transfer cancelled.');
+
+  const access = await ensureUserAccess(env, tgUser, chatId);
+  if (!access.allowed) return;
+
+  await editOrSend(
+    env,
+    chatId,
+    msgId,
+    `❌ <b>Balance Transfer Cancelled</b>\n${DIVIDER}\nYour balance was not modified.`,
+    {
+      reply_markup: {
+        inline_keyboard: [[{ text: '💰 Back to My Balance', callback_data: 'usr:balance' }]],
+      },
+    }
+  );
 }
 
 /**
@@ -230,3 +592,4 @@ export async function handleUpdateChannelView(env, tgUser, chatId) {
     reply_markup: updateChannelInlineKeyboard(channelUrl),
   });
 }
+
